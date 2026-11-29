@@ -2674,7 +2674,7 @@ mod tests {
 
     #[test]
     fn a_shared_save_name_is_shown_in_letters_the_menu_has() {
-        let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "Jason's boat ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
+        let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "a friend's boat ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
         let mut menu = Menu { values: vec![String::new(); ITEMS.len() + BINDS.len()], started: Vec::new(), at: ACTS + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None, capturing: None };
         menu.started = menu.values.clone();
         let check = |menu: &Menu| {

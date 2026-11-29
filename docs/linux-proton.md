@@ -269,7 +269,7 @@ and vkd3d-proton wrap a 32-bit buffer offset and read 4 GiB past a buffer
 9 to 10 minutes and some hours of play, without one Xid 13 or 109. The cost
 in frame rate was not measurable here; the title's CPU side limits it.
 
-Still open: in the chase cutscene after the prologue (`int_chase`), nearly
+Still open: in a chase cutscene after the prologue, nearly
 every run from one save hit `Xid 31` (`MMU Fault: ENGINE GRAPHICS ...
 GPCCLIENT_GCC faulted @ 0x5_8d249000`, almost always that address) about
 25 to 30 seconds in; the frames stop and 30 s later the title's watchdog
