@@ -16,6 +16,10 @@
 /game_dir.txt
 # What scripts\play-foxhound.exe is given when started with no arguments (Steam's "Play")
 /scripts/play-args.txt
+# Local secrets: the GitHub token gh and the fork's scripts read. Never committed,
+# in any folder.
+.env
+.env.*
 
 # Places people tend to drop data into. Keep data outside the repo instead.
 /game/
