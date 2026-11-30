@@ -4,7 +4,9 @@ No title file, no Proton and no card are used: umu-run, nvidia-smi, pactl, journ
 systemd-inhibit are small scripts in a folder of the test's own, first in its PATH. So are wmctrl,
 notify-send and date: the real wmctrl and notify-send act on the desktop of whoever is at this PC
 and must never run from a test (every test has the stand-ins in front of them, and the tests of a PC
-without them use a folder that has neither).
+without them use a folder that has neither). So are uname and df, for the preflight; what it reads
+under /proc, /sys and /dev is a folder of the test's own (PLAY_PROTON_ROOT), with the files of a
+PRIME laptop in it unless a test changes them.
 """
 import os
 from pathlib import Path
@@ -107,6 +109,26 @@ real "$@"
 """
 
 
+# uname -r as the test says (FAKE/uname-r); anything else is the real uname
+UNAME = r"""#!/usr/bin/env bash
+if [[ $1 == -r ]]; then cat "$FAKE/uname-r"; else PATH=${PATH#"$FAKE:"} uname "$@"; fi
+"""
+
+# df -Pk <path> as POSIX has it: a header and one row, "Available" in the fourth column, and the
+# real one's failure for a path that is not there. A path in a folder named cache has FAKE/df-cache free,
+# any other FAKE/df-other (kB).
+DF = r"""#!/usr/bin/env bash
+echo "$*" >> "$FAKE/df-calls"
+path=${@: -1}
+[[ -e $path ]] || { echo "df: $path: No such file or directory" >&2; exit 1; }
+case $path in */cache*) f=$FAKE/df-cache ;; *) f=$FAKE/df-other ;; esac
+echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+echo "/dev/x 1000000000 1 $(cat "$f") 1% /"
+"""
+
+GB = 1024 * 1024  # in kB
+
+
 def fast_list():
     body = PLAY[PLAY.index("\n:fast\n"):]
     body = body[: body.index("exit /b 0")]
@@ -147,6 +169,13 @@ class PlayProton(unittest.TestCase):
         self.tool("umu-run", UMU)
         self.tool("systemd-inhibit", INHIBIT)
         self.card(8151, 194)
+        self.tool("uname", UNAME)
+        self.tool("df", DF)
+        (self.fake / "uname-r").write_text("7.3.4-202.test\n")
+        (self.fake / "df-cache").write_text(f"{500 * GB}\n")
+        (self.fake / "df-other").write_text(f"{500 * GB}\n")
+        self.sysroot = root / "sysroot"
+        self.laptop()
         self.tool("pactl", "#!/usr/bin/env bash\necho 'Server Name: s'; echo 'Default Sink: speakers'\n")
         self.tool("wmctrl", WMCTRL)
         self.tool("notify-send", NOTIFY)
@@ -158,9 +187,54 @@ class PlayProton(unittest.TestCase):
         f.write_text(text)
         f.chmod(f.stat().st_mode | stat.S_IXUSR)
 
-    def card(self, total, used):
+    def card(self, total, used, driver="620.1"):
         self.tool("nvidia-smi", "#!/usr/bin/env bash\ncase $1 in *=name) echo 'A Card';; "
-                  f"*=memory.total) echo {total};; *=memory.used) echo {used};; *) echo 620.1;; esac\n")
+                  f"*=memory.total) echo {total};; *=memory.used) echo {used};; *) echo {driver};; esac\n")
+
+    def no_nvidia(self):
+        """nvidia-smi as it is on a PC without the driver's card: there, and silent."""
+        self.tool("nvidia-smi", "#!/usr/bin/env bash\nexit 9\n")
+
+    def put(self, path, text):
+        f = self.sysroot / path
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text)
+
+    def memory(self, available_kb=27_000_000, total_kb=32_000_000):
+        self.put("proc/meminfo", f"MemTotal:       {total_kb} kB\nMemFree:        1 kB\nMemAvailable:   {available_kb} kB\n")
+
+    def swaps(self, zram_kb=8388604, disk_kb=35019732):
+        rows = ["Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority"]
+        if zram_kb:
+            rows.append(f"/dev/zram0                              partition\t{zram_kb}\t0\t100")
+        if disk_kb:
+            rows.append(f"/dev/nvme0n1p4                          partition\t{disk_kb}\t0\t-1")
+        self.put("proc/swaps", "\n".join(rows) + "\n")
+
+    def drm(self, cards):
+        """/sys/class/drm as it is laid out: cardN/device/vendor, cardN/device/driver (a link to the
+        driver's folder) and one folder cardN-<output>/status for each output, 'connected' or not."""
+        import shutil
+        shutil.rmtree(self.sysroot / "sys/class/drm", ignore_errors=True)
+        for name, (vendor, driver, outputs) in cards.items():
+            d = self.sysroot / "sys/class/drm" / name / "device"
+            d.mkdir(parents=True)
+            (d / "vendor").write_text(vendor + "\n")
+            (d / "driver").symlink_to(f"../../../../bus/pci/drivers/{driver}")
+            for output, status in outputs.items():
+                self.put(f"sys/class/drm/{name}-{output}/status", status + "\n")
+
+    NVIDIA, AMD = "0x10de", "0x1002"
+
+    def laptop(self):
+        """The development laptop as it was measured on 2026-11-29, with a monitor on the NVIDIA card's
+        HDMI port and the PC's own panel on the other card."""
+        self.memory()
+        self.swaps()
+        self.put("proc/sys/vm/max_map_count", "16777216\n")
+        self.put("dev/ntsync", "")
+        self.drm({"card0": (self.NVIDIA, "nvidia", {"HDMI-A-1": "connected"}),
+                  "card1": (self.AMD, "amdgpu", {"DP-1": "disconnected", "eDP-1": "connected", "Writeback-1": "unknown"})})
 
     def kernel(self, lines):
         (self.fake / "kernel-lines").write_text(lines)
@@ -175,7 +249,8 @@ class PlayProton(unittest.TestCase):
 
     def environment(self, **more):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("VICTORY_", "XDG_", "GAMESCOPE"))}
-        env.update(PATH=f"{self.fake}:{env['PATH']}", HOME=self.tmp.name, FAKE=str(self.fake), DISPLAY=":9")
+        env.update(PATH=f"{self.fake}:{env['PATH']}", HOME=self.tmp.name, FAKE=str(self.fake), DISPLAY=":9",
+                   PLAY_PROTON_ROOT=str(self.sysroot))
         env.update(more)
         return env
 
@@ -453,6 +528,269 @@ class PlayProton(unittest.TestCase):
         self.run_it("--no-input-method")
         self.assertIn("UseXIM", (self.fake / "reg").read_text())
 
+
+    # ---- the preflight, in a start and with --check ----
+
+    def check(self, *options, game=False, **more):
+        """--check: without --game unless asked, so what it says is of the PC alone."""
+        if game:
+            cmd = self.command(*options, "--check", dry=False)
+        else:
+            cmd = [str(SCRIPT), "--prefix", str(self.prefix), "--check", *options]
+        return subprocess.run(cmd, env=self.environment(**more), capture_output=True, text=True, timeout=60)
+
+    def said(self, r, start):
+        """The one line --check says that begins with start, and none other may."""
+        lines = [l.removeprefix("play-proton: ") for l in r.stdout.splitlines() if l.removeprefix("play-proton: ").startswith(start)]
+        self.assertEqual(len(lines), 1, f"{start!r} in: {r.stdout}{r.stderr}")
+        return lines[0]
+
+    def tree(self):
+        return sorted((p.relative_to(self.tmp.name), p.lstat().st_mtime_ns) for p in Path(self.tmp.name).rglob("*") if self.fake not in p.parents
+                      and p != self.fake)
+
+    def test_check_says_what_it_read_on_the_laptop_of_2026_11_29(self):
+        r = self.check()
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stdout)
+        self.assertEqual(self.said(r, "vm.max_map_count"), "vm.max_map_count: 16777216: enough, 262144 are wanted")
+        self.assertIn("present", self.said(r, "/dev/ntsync"))
+        self.assertTrue(self.said(r, "swap").startswith("swap: 8 GB of zram and 33 GB on disk"))
+        self.assertTrue(self.said(r, "kernel:").startswith("kernel: 7.3.4-202.test: 6.7 or later"))
+        self.assertTrue(self.said(r, "NVIDIA driver").startswith("NVIDIA driver: 620.1: 615 or later"))
+        self.assertTrue(self.said(r, "memory").startswith("memory: 25 GB free of 30 GB: enough"))
+        self.assertIn("8151 MB, 194 MB in use", self.said(r, "card memory"))
+        self.assertIn("connected outputs: HDMI-A-1", self.said(r, "drm card0"))
+        self.assertIn("connected outputs: eDP-1 (the PC's own panel)", self.said(r, "drm card1"))
+        self.assertIn("NVIDIA, driver nvidia", self.said(r, "drm card0"))
+        self.assertIn("AMD, driver amdgpu", self.said(r, "drm card1"))
+        self.assertTrue(r.stdout.rstrip().endswith("0 would refuse a start, 0 would warn"), r.stdout)
+
+    def test_check_needs_no_title_and_with_one_looks_at_its_files(self):
+        r = self.check(game=False, PATH=f"{self.fake}:{os.environ['PATH']}")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("no --game", self.said(r, "files"))
+        r = self.check(game=True)
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stdout)
+        self.assertIn("are there", self.said(r, "files"))
+        self.assertNotIn("a folder of a name", r.stdout, "the title's folder is not said")
+        self.game.unlink()
+        r = self.check(game=True)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("no game_scarlett_master.exe", r.stderr)
+
+    def test_check_starts_nothing(self):
+        before = self.tree()
+        for options, game in (((), False), (("--null-sink", "--close-on-fault", "--minutes", "5"), False), (("--null-sink",), True)):
+            r = self.check(*options, game=game)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.tree(), before, "no folder, prefix, cache, record or log is made")
+        for name in ("args", "env", "reg", "done", "closed", "notify-calls", "pactl-calls", "windows"):
+            self.assertFalse((self.fake / name).exists(), name)
+        self.assertEqual(self.calls("wmctrl-calls"), ["-lp"], "wmctrl only lists, and only where it is asked for")
+        self.assertEqual([c for c in self.calls("journalctl-calls") if "--since" in c], [], "the kernel's log is not read for a run")
+        self.assertFalse(self.prefix.exists())
+        self.assertFalse((Path(self.tmp.name) / ".cache").exists())
+        self.assertFalse(self.leftovers())
+
+    def test_check_is_refused_with_what_starts_something(self):
+        for options in (("--dry-run",), ("--precompile",), ("--fetch",), ("--tool", "config")):
+            r = subprocess.run([str(SCRIPT), "--check", *options], env=self.environment(), capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 2, options)
+            self.assertIn("--check starts nothing", r.stderr)
+        self.assertFalse((self.fake / "args").exists())
+
+    def test_what_would_refuse_a_start_ends_check_with_2_and_a_warning_does_not(self):
+        env = self.environment()
+        env.pop("DISPLAY")
+        env.pop("WAYLAND_DISPLAY", None)
+        r = subprocess.run([str(SCRIPT), "--prefix", str(self.prefix), "--check"], env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("display: none, and the prefix is not made: would refuse: no display, and no prefix yet", r.stdout)
+        self.assertIn("1 would refuse a start", r.stdout)
+        self.assertTrue(r.stdout.count("\n") > 10, "the checks after the refused one are said too")
+        (self.prefix / "pfx").mkdir(parents=True)
+        r = subprocess.run([str(SCRIPT), "--prefix", str(self.prefix), "--check"], env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("display: none, but the prefix is made", r.stdout)
+        for sink in ("", " auto_null"):
+            self.tool("pactl", f"#!/usr/bin/env bash\necho 'Server Name: s'; echo 'Default Sink:{sink}'\n")
+            r = self.check()
+            self.assertEqual(r.returncode, 2, sink)
+            self.assertIn("would refuse: no sound device", r.stdout)
+            self.assertEqual(self.check("--null-sink").returncode, 0)
+        self.tool("pactl", "#!/usr/bin/env bash\necho 'Server Name: s'; echo 'Default Sink: speakers'\n")
+        self.tool("journalctl", "#!/usr/bin/env bash\nexit 1\n")
+        r = self.check("--close-on-fault")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("would refuse: --close-on-fault needs the kernel's log", r.stdout)
+        r = self.check("--minutes", "5")
+        self.assertEqual((r.returncode, r.stdout.count("would warn:")), (0, 1), "the log is a warning where nothing needs it")
+        self.tool("wmctrl", "#!/usr/bin/env bash\necho 'Cannot open display.' >&2\nexit 1\n")
+        r = self.check("--minutes", "5")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("would refuse: wmctrl cannot list windows", r.stdout)
+
+    def test_a_start_says_the_warnings_it_said_before(self):
+        self.memory(available_kb=3_000_000)
+        self.put("proc/sys/vm/max_map_count", "65530\n")
+        (self.sysroot / "dev/ntsync").unlink()
+        (self.fake / "df-other").write_text(f"{5 * GB}\n")
+        self.tool("pactl", "#!/usr/bin/env bash\nexit 1\n")
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for line in ("warning: only 2 GB of memory are free: close other programs first (a browser above all)",
+                     "warning: vm.max_map_count is under 262144: the title keeps about 100,000 views of single pages and splits more off",
+                     "warning: no /dev/ntsync (a kernel of 6.14 or later has it): Wine's waits are slower without it",
+                     "warning: less than 20 GB of disk are free where the prefix is",
+                     "warning: no sound server answers: the title freezes on loading without a playback device"):
+            self.assertIn("play-proton: " + line, r.stderr)
+        self.assertNotIn("would", r.stdout, "and a start says nothing else of the checks")
+        self.assertNotIn("enough", r.stdout)
+
+    def test_check_says_the_same_warnings_as_would_warn(self):
+        self.memory(available_kb=3_000_000)
+        self.put("proc/sys/vm/max_map_count", "65530\n")
+        (self.sysroot / "dev/ntsync").unlink()
+        (self.fake / "df-other").write_text(f"{5 * GB}\n")
+        r = self.check()
+        self.assertEqual(r.returncode, 0, "a warning refuses nothing")
+        self.assertIn("memory: 2 GB free of 30 GB: would warn: only 2 GB of memory", r.stdout)
+        self.assertIn("vm.max_map_count: 65530: would warn", r.stdout)
+        self.assertIn("/dev/ntsync: absent: would warn", r.stdout)
+        self.assertIn("disk where the prefix goes: 5 GB free: would warn: less than 20 GB", r.stdout)
+        self.assertIn("5 would warn", r.stdout, "the prefix's disk and the caches', which are on one disk here")
+
+    def test_the_prefixs_disk_is_not_judged_where_its_folder_is_not_made_as_before(self):
+        r = self.check("--prefix", str(Path(self.tmp.name) / "none" / "prefix"))
+        self.assertIn("is not made yet: not judged, and a start does not judge it either", r.stdout)
+        self.assertEqual(r.returncode, 0)
+
+    def test_the_kernel_must_be_6_7_or_later(self):
+        for release, ok in (("6.6.9-200.fc39.x86_64", False), ("5.15.0-generic", False), ("6.7.0", True), ("6.7.1-arch1-1", True),
+                            ("6.10.2-1-default", True), ("7.3.4-202.nobara.fc44.x86_64", True), ("6.14.0-rc2+", True)):
+            (self.fake / "uname-r").write_text(release + "\n")
+            r = self.check()
+            line = self.said(r, "kernel:")
+            self.assertEqual("would warn" in line, not ok, f"{release}: {line}")
+            self.assertEqual(r.returncode, 0)
+            warned = self.run_it().stderr
+            self.assertEqual("older than 6.7" in warned, not ok, f"{release}: {warned}")
+        (self.fake / "uname-r").write_text("6.6.1\n")
+        self.assertIn("warning: the kernel is older than 6.7: its tracking of written pages (PAGEMAP_SCAN)", self.run_it().stderr)
+
+    def test_a_kernel_whose_version_cannot_be_read_warns(self):
+        (self.fake / "uname-r").write_text("unknown\n")
+        self.assertIn("would warn: the kernel's version cannot be read", self.check().stdout)
+        self.assertIn("the kernel's version cannot be read", self.run_it().stderr)
+
+    def test_the_nvidia_driver_must_be_615_or_later_for_reflex(self):
+        for driver, ok in (("614.99", False), ("550.54.14", False), ("615.0", True), ("615.12.01", True), ("620.70.06", True), ("1000.1", True)):
+            self.card(8151, 194, driver=driver)
+            line = self.said(self.check(), "NVIDIA driver")
+            self.assertEqual("would warn" in line, not ok, f"{driver}: {line}")
+            warned = self.run_it().stderr
+            self.assertEqual("older than 615" in warned, not ok, f"{driver}: {warned}")
+        self.card(8151, 194, driver="550.54.14")
+        self.assertEqual(self.run_it("--reflex", "off").returncode, 0)
+        self.assertNotIn("615", self.run_it("--reflex", "off").stderr, "with Reflex off the driver's age is no fault")
+        self.assertIn("but it is off here", self.check("--reflex", "off").stdout)
+        self.card(8151, 194, driver="a.b")
+        self.assertIn("would warn: the driver's version cannot be read", self.check().stdout)
+
+    def test_without_an_nvidia_driver_nothing_is_said_of_it_in_a_start_and_check_says_it_is_not_judged(self):
+        self.no_nvidia()
+        self.drm({"card0": (self.AMD, "amdgpu", {"eDP-1": "connected"})})
+        r = self.check()
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("NVIDIA driver: nvidia-smi gives none: not judged", r.stdout)
+        self.assertIn("card memory: no NVIDIA card: not judged", r.stdout)
+        self.assertEqual(self.run_it().stderr, "")
+
+    def test_swap_and_zram_together_must_be_8_gb(self):
+        for zram, disk, ok in ((8388604, 0, True), (0, 8388604, True), (4 * GB, 4 * GB, True), (2 * GB, 0, False), (0, 0, False),
+                               (1 * GB, 6 * GB, False)):
+            self.swaps(zram, disk)
+            r = self.check()
+            line = self.said(r, "swap")
+            self.assertEqual("would warn" in line, not ok, f"{zram} {disk}: {line}")
+            self.assertEqual(r.returncode, 0)
+            self.assertEqual("of swap and zram" in self.run_it().stderr, not ok, f"{zram} {disk}")
+        self.swaps(2 * GB, 3 * GB)
+        self.assertIn("swap: 2 GB of zram and 3 GB on disk, beside 30 GB of memory: would warn: under 8 GB of swap and zram", self.check().stdout)
+        (self.sysroot / "proc/swaps").unlink()
+        self.assertIn("swap: 0 GB of zram and 0 GB on disk", self.check().stdout, "a PC that has no list has no swap")
+
+    def test_the_disk_of_the_caches_is_looked_at_where_they_go_and_must_have_8_gb(self):
+        cache = Path(self.tmp.name) / "cache"
+        cache.mkdir()
+        for free, ok in ((9 * GB, True), (8 * GB, True), (7 * GB, False), (0, False)):
+            (self.fake / "df-cache").write_text(f"{free}\n")
+            r = self.check(XDG_CACHE_HOME=str(cache))
+            line = self.said(r, "disk where the caches go")
+            self.assertEqual("would warn" in line, not ok, line)
+            self.assertEqual(r.returncode, 0)
+            self.assertEqual("less than 8 GB of disk are free where the shader caches go" in self.run_it(XDG_CACHE_HOME=str(cache)).stderr, not ok)
+        self.assertIn(f"-Pk {cache}", self.calls("df-calls"), "the cache's own folder, for the nearest one there is")
+        self.assertIn("disk where the caches go", self.said(self.check(XDG_CACHE_HOME=str(cache)), "disk where the caches go"))
+        # the folder is not made yet (nor is its parent's folder): the nearest one that is there is asked
+        fresh = Path(self.tmp.name) / "cache2"
+        fresh.mkdir()
+        (self.fake / "df-calls").unlink()
+        (self.fake / "df-cache").write_text(f"{1 * GB}\n")
+        r = self.check(XDG_CACHE_HOME=str(fresh / "not" / "yet"))
+        self.assertIn("would warn", self.said(r, "disk where the caches go"))
+        self.assertIn(f"-Pk {fresh}", self.calls("df-calls"))
+        self.assertFalse((fresh / "not").exists(), "and nothing is made")
+
+    def test_the_card_that_renders_is_the_nvidia_one_beside_another_makers_and_its_screen_is_looked_for(self):
+        r = self.check()
+        self.assertIn("render card: A Card: named by --card, or taken because it is an NVIDIA card beside another maker's", r.stdout)
+        self.assertIn("screen: HDMI-A-1 on the NVIDIA card: a frame is shown by the card that drew it", r.stdout)
+        self.assertEqual(self.dry()[1]["VKD3D_FILTER_DEVICE_NAME"], "A Card")
+        # the monitor is off or unplugged: only the panel on the other card is connected
+        self.drm({"card0": (self.NVIDIA, "nvidia", {"HDMI-A-1": "disconnected"}),
+                  "card1": (self.AMD, "amdgpu", {"eDP-1": "connected"})})
+        r = self.check()
+        self.assertEqual(r.returncode, 0, "a warning")
+        self.assertIn("screen: none connected on the NVIDIA card: would warn: no screen is connected on the card that renders", r.stdout)
+        self.assertIn("connected outputs: none", self.said(r, "drm card0"))
+        warned = self.run_it()
+        self.assertEqual(warned.returncode, 0)
+        self.assertIn("warning: no screen is connected on the card that renders", warned.stderr)
+
+    def test_which_card_renders_is_not_decided_where_nothing_picks_it(self):
+        self.no_nvidia()
+        r = self.check()
+        self.assertIn("render card: not decided, 2 makers' cards and no NVIDIA one answers nvidia-smi: would warn", r.stdout)
+        self.assertIn("left to Vulkan: --card <name> says", r.stdout)
+        self.assertIn("warning: which of 2 cards renders is left to Vulkan", self.run_it().stderr)
+        r = self.check("--card", "any")
+        self.assertIn("render card: --card any, 2 makers' cards: whichever Vulkan lists first renders, as asked", r.stdout)
+        self.assertNotIn("left to Vulkan", self.run_it("--card", "any").stderr)
+        r = self.check("--card", "Radeon")
+        self.assertIn("render card: --card Radeon: its screen cannot be told from /sys", r.stdout)
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(self.run_it("--card", "Radeon").stderr, "")
+
+    def test_a_pc_with_one_card_has_none_to_choose_and_a_pc_without_a_list_of_them_says_so(self):
+        self.drm({"card0": (self.NVIDIA, "nvidia", {"DP-1": "connected"})})
+        r = self.check()
+        self.assertIn("render card: the only maker's card here: there is no choice to make: A Card", r.stdout)
+        self.assertNotIn("screen:", r.stdout)
+        self.assertEqual(self.run_it().stderr, "")
+        self.assertNotIn("VKD3D_FILTER_DEVICE_NAME", self.dry()[1])
+        self.drm({})
+        self.assertIn("cards: none under", self.check().stdout)
+
+    def test_check_reads_the_screens_of_both_cards_and_says_a_panel_is_one(self):
+        self.drm({"card0": (self.NVIDIA, "nvidia", {"HDMI-A-1": "connected", "DP-1": "connected", "DP-2": "disconnected"}),
+                  "card1": (self.AMD, "amdgpu", {"eDP-1": "connected"}),
+                  "card2": ("0x8086", "i915", {"LVDS-1": "connected", "HDMI-A-2": "disconnected"})})
+        r = self.check()
+        self.assertIn("connected outputs: DP-1 HDMI-A-1", self.said(r, "drm card0"))
+        self.assertIn("Intel, driver i915, connected outputs: LVDS-1 (the PC's own panel)", self.said(r, "drm card2"))
+        self.assertIn("screen: DP-1 HDMI-A-1 on the NVIDIA card", r.stdout)
+        self.assertIn("3 makers' cards", self.check("--card", "any").stdout)
 
     # ---- the stop signs, said while the run goes, and the window asked to close ----
 
