@@ -36,6 +36,11 @@
 #   --tool <words>      run `victory.exe <words>` in the same environment, for example --tool config;
 #                       takes all that follows it, so it goes last (after --dry-run too)
 #   --dry-run           print what would be run and set, and do nothing
+#   --check             run the preflight (below) and say what each check looked at and what it makes
+#                       of it, one line each; start nothing (not with --dry-run, --precompile,
+#                       --fetch or --tool). --game is not needed: the checks are of this PC. With it
+#                       the title's folder, victory.exe and Proton are looked at too, and a missing
+#                       one is a refusal. Ends with 2 where a start would have been refused, else 0
 #
 # Differences from PLAY.cmd: nothing is asked, choices are not remembered, and what F1 saved is
 # left in its file (it goes over the options here, as it does for `victory play`; --set goes over
@@ -46,12 +51,24 @@
 # refused at the start. The window asked is one that was not there before the start and whose
 # process' command line holds victory.exe's file name, and no other.
 #
+# The preflight, before every start (the same lines with --check): a warning where memory is under 25
+# GB free, swap and zram together under 8 GB, vm.max_map_count under 262144, /dev/ntsync is absent,
+# the disk is under 20 GB free where the prefix goes or under 8 GB where the caches go, the kernel
+# is older than 6.7 (the write watch's tracking), the NVIDIA driver is older than 615 (Reflex; not
+# with --reflex off), the kernel's log cannot be read, no sound server answers, which of several
+# makers' cards renders is not decided, or the card that renders has no screen on it (every frame
+# crosses to the other card). A refusal where there is no display and no prefix yet, no sound
+# device (--null-sink gives one), or --close-on-fault or --minutes cannot work (no kernel's log for
+# the first, wmctrl cannot list windows for either). The card that renders and the screens on each
+# card are read from /sys/class/drm. PLAY_PROTON_ROOT, for the tests, is a folder that /proc, /sys
+# and /dev are read under; unset they are read where they are.
+#
 # While the run goes, every 5 seconds the kernel's log since the start is read for the stop signs
 # below. The first time one is there it is said here and, where notify-send is installed, shown as
 # a critical notice; the run is left alone unless --close-on-fault is given. The reading ends with
 # the run and leaves no process behind.
 #
-# Ends with the program's own status, or with 3 where that was 0 and the kernel logged, during the
+# Ends with the program's own status (--check: see there), or with 3 where that was 0 and the kernel logged, during the
 # run, an Xid, a failed mapping of the card's memory or an out-of-memory kill: such a run has failed.
 set -euo pipefail
 
@@ -66,7 +83,8 @@ repo=$(dirname "$here")
 game= victory= prefix=${XDG_DATA_HOME:-$HOME/.local/share}/victory-proton/prefix proton= runner=
 res=1440 width= series_s= window= dlss=quality rr=1 fg=ready hdr= hdr_white=203 fps=1000 ui=band
 reflex=boost speed=1 card=auto budget= dxc= plain= null_sink= no_im= proton_log= fetch= dry=
-precompile= every= close_on_fault= minutes= tool=()
+precompile= every= close_on_fault= minutes= check= tool=()
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/victory-proton
 sets=()
 
 need() { [[ $# -ge 2 && -n $2 ]] || die "$1 needs a value"; }
@@ -102,6 +120,7 @@ while (($#)); do
         --dry-run) dry=1 ;;
         --close-on-fault) close_on_fault=1 ;;
         --minutes) need "$@"; minutes=$2; shift ;;
+        --check) check=1 ;;
         --precompile) precompile=1; if [[ ${2:-} == all ]]; then every=1; shift; fi ;;
         --tool) shift; (($#)) || die "--tool needs a command"; tool=("$@"); break ;;
         -h|--help) sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed -E '$d; s/^# ?//'; exit 0 ;;
@@ -136,7 +155,237 @@ fi
 if [[ -n $close_on_fault || -n $minutes ]]; then
     command -v wmctrl >/dev/null || die "--close-on-fault and --minutes ask the title's window to close through wmctrl, which is not installed (nothing here ends a run by force)"
 fi
+if [[ -n $check ]]; then
+    [[ -z $dry && -z $precompile && -z $fetch && ${#tool[@]} -eq 0 ]] || die "--check starts nothing and gets nothing: not with --dry-run, --precompile, --fetch or --tool"
+fi
 for s in "${sets[@]}"; do [[ $s =~ ^VICTORY_[A-Z0-9_]+= ]] || die "--set takes VICTORY_NAME=value, not: $s"; done
+
+# ---- what this PC has ----
+# The preflight. In a start each check that finds a fault says it as a warning, or ends the start
+# where it cannot go on. With --check the same checks run, each says what it looked at and what it
+# makes of it, and nothing is started (see the end of this block).
+# the root of /proc, /sys and /dev, for the tests: a folder of stand-in files where they are read here
+proot=${PLAY_PROTON_ROOT:-}
+check_refused=0 check_warned=0
+# one check's outcome: its level (ok, note, warn or refuse), what it looked at, what it makes of it. In
+# a start a warn is said as a warning and a refuse ends it with the sentence; ok and note say nothing.
+# In --check every one is said, and a refuse is counted, not taken.
+outcome() {
+    local level=$1 seen=$2 text=$3
+    if [[ -n $check ]]; then
+        case $level in
+            ok|note) say "$seen: $text" ;;
+            warn) say "$seen: would warn: $text"; check_warned=$((check_warned + 1)) ;;
+            refuse) say "$seen: would refuse: $text"; check_refused=$((check_refused + 1)) ;;
+        esac
+    else
+        case $level in
+            warn) warn "$text" ;;
+            refuse) die "$text" ;;
+        esac
+    fi
+}
+# whole GB, rounded, from kB
+gb() { echo $((($1 + 524288) / 1048576)); }
+
+nvidia() { command -v nvidia-smi >/dev/null && timeout 15 nvidia-smi --query-gpu="$1" --format=csv,noheader,nounits 2>/dev/null | head -n 1; }
+# the NVIDIA card's own words, how many makers' cards there are, and the card a start renders on
+look_at_cards() {
+    nv_name=$(nvidia name || true) nv_total=$(nvidia memory.total || true) nv_used=$(nvidia memory.used || true)
+    nv_driver=$(nvidia driver_version || true)
+    card_count=$(cat "$proot"/sys/class/drm/card*/device/vendor 2>/dev/null | sort -u | wc -l || true)
+    card_asked=$card
+    if [[ $card == auto ]]; then
+        card=any
+        if [[ -n $nv_name && $card_count -gt 1 ]]; then card=$nv_name; fi
+    fi
+}
+
+# Which card renders and which outputs are connected on which card, from /sys/class/drm (no program
+# on the card). The card renders on is the NVIDIA one when $card is its name, and then it is a
+# fault if the screen is on the other card: every frame goes across to it (PRIME) before it is shown.
+# A card that --card names and is not the NVIDIA one cannot be told apart in /sys, which holds no
+# names, only makers.
+cards_and_outputs() {
+    local d name maker vendor driver o connected on_nvidia=() renders=
+    if [[ $card != any && -n $nv_name && ${nv_name,,} == *"${card,,}"* ]]; then renders=1; fi
+    for d in "$proot"/sys/class/drm/card*; do
+        name=${d##*/}
+        [[ $name != *-* && -f $d/device/vendor ]] || continue
+        vendor=$(<"$d/device/vendor")
+        case $vendor in 0x10de) maker=NVIDIA ;; 0x1002) maker=AMD ;; 0x8086) maker=Intel ;; *) maker="maker $vendor" ;; esac
+        driver=$(basename "$(readlink "$d/device/driver" 2>/dev/null || echo unknown)")
+        connected=()
+        for o in "$d"-*; do
+            [[ -f $o/status && $(<"$o/status") == connected ]] || continue
+            o=${o##*/}; o=${o#"$name"-}
+            case $o in eDP-*|LVDS-*|DSI-*) o="$o (the PC's own panel)" ;; esac
+            connected+=("$o")
+        done
+        if [[ $vendor == 0x10de ]]; then on_nvidia+=("${connected[@]}"); fi
+        [[ -z $check ]] || say "drm $name: $maker, driver $driver, connected outputs: ${connected[*]:-none}"
+    done
+    if ((card_count == 0)); then
+        outcome note "cards: none under $proot/sys/class/drm" "not judged: which card renders and where the screen is cannot be read here"
+    elif ((card_count <= 1)); then
+        outcome ok "render card: the only maker's card here" "there is no choice to make${nv_name:+: $nv_name}"
+    elif [[ -n $renders ]]; then
+        outcome ok "render card: $card" "named by --card, or taken because it is an NVIDIA card beside another maker's; VKD3D_FILTER_DEVICE_NAME and DXVK_FILTER_DEVICE_NAME are set to its name"
+        if ((${#on_nvidia[@]})); then
+            outcome ok "screen: ${on_nvidia[*]} on the NVIDIA card" "a frame is shown by the card that drew it"
+        else
+            outcome warn "screen: none connected on the NVIDIA card" "no screen is connected on the card that renders: every frame crosses to the other card to be shown (a monitor on the NVIDIA card's own port avoids it)"
+        fi
+    elif [[ $card == any && $card_asked != any ]]; then
+        outcome warn "render card: not decided, $card_count makers' cards and no NVIDIA one answers nvidia-smi" "which of $card_count cards renders is left to Vulkan: --card <name> says"
+    elif [[ $card == any ]]; then
+        outcome note "render card: --card any, $card_count makers' cards" "whichever Vulkan lists first renders, as asked"
+    else
+        outcome note "render card: --card $card" "its screen cannot be told from /sys, which holds no card names: not judged"
+    fi
+}
+
+pc_checks() {
+    local has_display= kernel_release swaps zram_kb disk_kb total_kb mem_total_mb d cache_free_kb want_kb
+    [[ -z ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] || has_display=1
+    if [[ ! -d $prefix/pfx && -z $has_display ]]; then
+        outcome refuse "display: none, and the prefix is not made" "no display, and no prefix yet: the first start of a prefix does not end without one"
+    elif [[ -n $has_display ]]; then
+        outcome ok "display: ${DISPLAY:+DISPLAY=$DISPLAY }${WAYLAND_DISPLAY:+WAYLAND_DISPLAY=$WAYLAND_DISPLAY}" "there is one"
+    else
+        outcome ok "display: none, but the prefix is made" "a start does not need one now"
+    fi
+    mem_mb=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' "$proot/proc/meminfo")
+    mem_total_mb=$(awk '/^MemTotal:/ {print int($2 / 1024)}' "$proot/proc/meminfo")
+    # one laptop of 32 GB, four starts from a fresh prefix: from 22 GB free it went down to 2 GB, compiles
+    # were put off and it stayed at 3 fps; the three from 27 GB kept 4 to 8 GB and ran at 6 to 8 fps
+    if ((mem_mb >= 25000)); then
+        outcome ok "memory: $((mem_mb / 1024)) GB free of $((mem_total_mb / 1024)) GB" "enough, a start wants 25 GB free"
+    else
+        outcome warn "memory: $((mem_mb / 1024)) GB free of $((mem_total_mb / 1024)) GB" "only $((mem_mb / 1024)) GB of memory are free: close other programs first (a browser above all)"
+    fi
+    # zram counts as swap here: it is swap in memory, and the title's memory goes into it before the
+    # kernel kills anything. 8 GB all together is a guess, not a measurement: the laptop that ran the
+    # title had 8 GB of zram and 33 GB on disk, and no run of it was made with less.
+    swaps=$(awk 'NR > 1 { if ($1 ~ /zram/) z += $3; else d += $3 } END { print z + 0, d + 0 }' "$proot/proc/swaps" 2>/dev/null || echo "0 0")
+    read -r zram_kb disk_kb <<<"$swaps"
+    total_kb=$((zram_kb + disk_kb))
+    if (($(gb "$total_kb") >= 8)); then
+        outcome ok "swap: $(gb "$zram_kb") GB of zram and $(gb "$disk_kb") GB on disk, beside $((mem_total_mb / 1024)) GB of memory" "enough, 8 GB or more are wanted"
+    else
+        outcome warn "swap: $(gb "$zram_kb") GB of zram and $(gb "$disk_kb") GB on disk, beside $((mem_total_mb / 1024)) GB of memory" "under 8 GB of swap and zram: where memory runs out the kernel kills the title at once (zram or a swap file makes room)"
+    fi
+    map_count=$(cat "$proot/proc/sys/vm/max_map_count" 2>/dev/null || echo 0)
+    if ((map_count >= 262144)); then
+        outcome ok "vm.max_map_count: $map_count" "enough, 262144 are wanted"
+    else
+        outcome warn "vm.max_map_count: $map_count" "vm.max_map_count is under 262144: the title keeps about 100,000 views of single pages and splits more off"
+    fi
+    if [[ -e $proot/dev/ntsync ]]; then
+        outcome ok "/dev/ntsync: present" "Wine's waits use it"
+    else
+        outcome warn "/dev/ntsync: absent" "no /dev/ntsync (a kernel of 6.14 or later has it): Wine's waits are slower without it"
+    fi
+    free_kb=$(df -Pk "$(dirname "$prefix")" 2>/dev/null | awk 'NR == 2 {print $4}' || true)
+    if [[ ! $free_kb =~ ^[0-9]+$ ]]; then
+        outcome note "disk where the prefix goes: $(dirname "$prefix") is not made yet" "not judged, and a start does not judge it either"
+    elif ((free_kb >= 20 * 1024 * 1024)); then
+        outcome ok "disk where the prefix goes: $(gb "$free_kb") GB free" "enough, 20 GB are wanted"
+    else
+        outcome warn "disk where the prefix goes: $(gb "$free_kb") GB free" "less than 20 GB of disk are free where the prefix is"
+    fi
+    # the caches may not be made yet: the nearest folder that is there says. The driver's cache stops at
+    # 4 GiB (its size above) and vkd3d-proton's grows beside it; 8 GB is twice that, a guess. Four
+    # starts of one prefix left 1.4 GB there.
+    d=$cache
+    while [[ ! -d $d && $d != / ]]; do d=$(dirname "$d"); done
+    cache_free_kb=$(df -Pk "$d" 2>/dev/null | awk 'NR == 2 {print $4}' || true)
+    if [[ ! $cache_free_kb =~ ^[0-9]+$ ]]; then
+        outcome note "disk where the caches go ($cache): not known" "not judged"
+    elif ((cache_free_kb >= 8 * 1024 * 1024)); then
+        outcome ok "disk where the caches go ($cache): $(gb "$cache_free_kb") GB free" "enough, 8 GB are wanted"
+    else
+        outcome warn "disk where the caches go ($cache): $(gb "$cache_free_kb") GB free" "less than 8 GB of disk are free where the shader caches go: the driver's alone can take 4 GB"
+    fi
+    # PAGEMAP_SCAN, which Wine's write watch asks the kernel to track written pages with, came with 6.7
+    kernel_release=$(uname -r)
+    if [[ ! $kernel_release =~ ^([0-9]+)\.([0-9]+) ]]; then
+        outcome warn "kernel: $kernel_release" "the kernel's version cannot be read: the write watch needs 6.7 or later"
+    elif ((BASH_REMATCH[1] > 6 || (BASH_REMATCH[1] == 6 && BASH_REMATCH[2] >= 7))); then
+        outcome ok "kernel: $kernel_release" "6.7 or later, which the write watch's tracking needs"
+    else
+        outcome warn "kernel: $kernel_release" "the kernel is older than 6.7: its tracking of written pages (PAGEMAP_SCAN), which the write watch uses, is not there"
+    fi
+    # Reflex goes through dxvk-nvapi and needs the driver's 615 (docs/linux-macos-plan.md, Phase 6)
+    if [[ -z $nv_driver ]]; then
+        outcome note "NVIDIA driver: nvidia-smi gives none" "not judged: without an NVIDIA card and driver there is no Reflex and no DLSS"
+    elif [[ ! $nv_driver =~ ^([0-9]+)\. ]]; then
+        outcome warn "NVIDIA driver: $nv_driver" "the driver's version cannot be read: Reflex needs 615 or later"
+    elif ((BASH_REMATCH[1] >= 615)); then
+        outcome ok "NVIDIA driver: $nv_driver" "615 or later, which Reflex needs"
+    elif [[ $reflex == off ]]; then
+        outcome ok "NVIDIA driver: $nv_driver" "older than 615, which Reflex needs, but it is off here"
+    else
+        outcome warn "NVIDIA driver: $nv_driver" "the NVIDIA driver is older than 615: Reflex does not work (--reflex off leaves it out)"
+    fi
+    outcome note "card memory: ${nv_name:-no NVIDIA card}${nv_total:+, $nv_total MB, ${nv_used:-?} MB in use}" "not judged: what the title needs depends on the size it draws at"
+    cards_and_outputs
+    kernel_log=1
+    if journalctl -k -n 1 -q >/dev/null 2>&1; then
+        outcome ok "kernel's log: can be read" "a stop sign in it will be seen"
+    else
+        kernel_log=
+        outcome warn "kernel's log: cannot be read" "the kernel's log cannot be read: an Xid or an out-of-memory kill will not be seen"
+    fi
+    if [[ -n $close_on_fault && -z $kernel_log ]]; then
+        outcome refuse "--close-on-fault: no kernel's log" "--close-on-fault needs the kernel's log, which cannot be read (the systemd-journal group may)"
+    fi
+    if [[ -n $close_on_fault || -n $minutes ]]; then
+        if wmctrl -lp >/dev/null 2>&1; then
+            outcome ok "wmctrl: lists windows" "the title's window can be asked to close"
+        else
+            outcome refuse "wmctrl: cannot list windows" "wmctrl cannot list windows here (it needs X or XWayland): --close-on-fault and --minutes cannot find the title's window"
+        fi
+    fi
+    # the title freezes on loading without a playback device (issue 305)
+    sink_module=
+    trap unload_sink EXIT
+    sound=
+    command -v pactl >/dev/null && sound=$(timeout 10 pactl info 2>/dev/null || true)
+    if [[ -n $sound ]]; then
+        if [[ -n $null_sink ]]; then
+            if [[ -n $check ]]; then
+                outcome ok "sound: a server answers, and --null-sink was asked" "a device that goes nowhere would be loaded for the run and taken back"
+            else
+                sink_module=$(pactl load-module module-null-sink sink_name=victory_null)
+                put PULSE_SINK victory_null
+            fi
+        elif [[ $sound =~ (^|$'\n')Default\ Sink:\ ?(auto_null)?($|$'\n') ]]; then
+            outcome refuse "sound: a server answers, and its default device is none" "no sound device: the title freezes on loading without one (--null-sink gives it one)"
+        else
+            outcome ok "sound: a server answers and has a default device" "the title will not freeze on loading"
+        fi
+    else
+        outcome warn "sound: no server answers" "no sound server answers: the title freezes on loading without a playback device"
+    fi
+}
+unload_sink() { [[ -z $sink_module ]] || pactl unload-module "$sink_module" >/dev/null 2>&1 || true; }
+
+# --check: the checks above for this PC, and nothing started: no program of Proton's, no prefix or
+# folder made, no record, no watcher. The only commands run are the ones that read: nvidia-smi's
+# queries, journalctl -k -n 1, wmctrl -lp (only where --close-on-fault or --minutes is asked for),
+# pactl info, uname and df. It exits with 2 where a start would have been refused, else with 0.
+check_this_pc() {
+    look_at_cards
+    pc_checks
+    say "$check_refused would refuse a start, $check_warned would warn"
+    ((check_refused == 0)) || exit 2
+    exit 0
+}
+if [[ -n $check && -z $game ]]; then
+    say "files: no --game, so the title's folder, victory.exe and Proton are not looked at (the checks here are of this PC; --game adds them)"
+    check_this_pc
+fi
 
 # ---- the files ----
 exe_name=game_scarlett_master.exe
@@ -168,6 +417,10 @@ if [[ -z $runner ]]; then
     if command -v umu-run >/dev/null; then runner=umu; else runner=proton; fi
 fi
 [[ $runner != umu ]] || command -v umu-run >/dev/null || die "umu-run is not installed: --runner proton"
+if [[ -n $check ]]; then
+    say "files: $exe_name and victory.exe are there, Proton is there ($(tail -n 1 "$proton/version" 2>/dev/null || echo "no version file")), the runner is $runner"
+    check_this_pc
+fi
 
 winpath() { local p; p=$(realpath -m -- "$1"); printf 'Z:%s' "${p//\//\\}"; }
 
@@ -210,7 +463,6 @@ if [[ -z $plain ]]; then
 fi
 # Steam sets NVIDIA's disk cache for its own games and nothing does here: every run compiled every
 # pipeline again. A size of 4 GiB and over is read into 32 bits, as if it were 0.
-cache=${XDG_CACHE_HOME:-$HOME/.cache}/victory-proton
 put __GL_SHADER_DISK_CACHE 1
 put __GL_SHADER_DISK_CACHE_PATH "$cache/nvidia"
 put __GL_SHADER_DISK_CACHE_SIZE 4294967295
@@ -222,13 +474,7 @@ if [[ ${XDG_CURRENT_DESKTOP:-} == gamescope || -n ${GAMESCOPE_WAYLAND_DISPLAY:-}
     put VK_LOADER_LAYERS_ENABLE VK_LAYER_FROG_gamescope_wsi_x86_64
 fi
 
-nvidia() { command -v nvidia-smi >/dev/null && timeout 15 nvidia-smi --query-gpu="$1" --format=csv,noheader,nounits 2>/dev/null | head -n 1; }
-nv_name=$(nvidia name || true) nv_total=$(nvidia memory.total || true) nv_used=$(nvidia memory.used || true)
-card_count=$(cat /sys/class/drm/card*/device/vendor 2>/dev/null | sort -u | wc -l || true)
-if [[ $card == auto ]]; then
-    card=any
-    if [[ -n $nv_name && $card_count -gt 1 ]]; then card=$nv_name; fi
-fi
+look_at_cards
 if [[ $card != any ]]; then
     put VKD3D_FILTER_DEVICE_NAME "$card"
     put DXVK_FILTER_DEVICE_NAME "$card"
@@ -322,42 +568,7 @@ if [[ -n $dry ]]; then
     exit 0
 fi
 
-# ---- what this PC has ----
-if [[ ! -d $pfx && -z ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]]; then
-    die "no display, and no prefix yet: the first start of a prefix does not end without one"
-fi
-mem_mb=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)
-# one laptop of 32 GB, four starts from a fresh prefix: from 22 GB free it went down to 2 GB, compiles
-# were put off and it stayed at 3 fps; the three from 27 GB kept 4 to 8 GB and ran at 6 to 8 fps
-((mem_mb >= 25000)) || warn "only $((mem_mb / 1024)) GB of memory are free: close other programs first (a browser above all)"
-map_count=$(cat /proc/sys/vm/max_map_count 2>/dev/null || echo 0)
-((map_count >= 262144)) ||
-    warn "vm.max_map_count is under 262144: the title keeps about 100,000 views of single pages and splits more off"
-[[ -e /dev/ntsync ]] || warn "no /dev/ntsync (a kernel of 6.14 or later has it): Wine's waits are slower without it"
-free_kb=$(df -Pk "$(dirname "$prefix")" 2>/dev/null | awk 'NR == 2 {print $4}' || true)
-[[ ! $free_kb =~ ^[0-9]+$ ]] || ((free_kb >= 20 * 1024 * 1024)) || warn "less than 20 GB of disk are free where the prefix is"
-kernel_log=1
-journalctl -k -n 1 -q >/dev/null 2>&1 || { kernel_log=; warn "the kernel's log cannot be read: an Xid or an out-of-memory kill will not be seen"; }
-[[ -z $close_on_fault || -n $kernel_log ]] || die "--close-on-fault needs the kernel's log, which cannot be read (the systemd-journal group may)"
-if [[ -n $close_on_fault || -n $minutes ]]; then
-    wmctrl -lp >/dev/null 2>&1 || die "wmctrl cannot list windows here (it needs X or XWayland): --close-on-fault and --minutes cannot find the title's window"
-fi
-# the title freezes on loading without a playback device (issue 305)
-sink_module=
-unload_sink() { [[ -z $sink_module ]] || pactl unload-module "$sink_module" >/dev/null 2>&1 || true; }
-trap unload_sink EXIT
-sound=
-command -v pactl >/dev/null && sound=$(timeout 10 pactl info 2>/dev/null || true)
-if [[ -n $sound ]]; then
-    if [[ -n $null_sink ]]; then
-        sink_module=$(pactl load-module module-null-sink sink_name=victory_null)
-        put PULSE_SINK victory_null
-    elif [[ $sound =~ (^|$'\n')Default\ Sink:\ ?(auto_null)?($|$'\n') ]]; then
-        die "no sound device: the title freezes on loading without one (--null-sink gives it one)"
-    fi
-else
-    warn "no sound server answers: the title freezes on loading without a playback device"
-fi
+pc_checks
 
 for i in "${!env_names[@]}"; do export "${env_names[$i]}=${env_values[$i]}"; done
 # what the shell holds of the layer's own switches is not this start's
@@ -397,7 +608,7 @@ masked() { local s=$1; s=${s//"$game_dir"/<the title\'s folder>}; s=${s//"$(winp
     echo "kernel $(uname -r)"
     echo "processor $(grep -m 1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ //'), $(nproc) threads"
     echo "memory $(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo) MB, $mem_mb MB free at the start"
-    echo "card ${nv_name:-no NVIDIA card}, ${nv_total:-?} MB, ${nv_used:-?} MB in use at the start, driver $(nvidia driver_version || echo '?')"
+    echo "card ${nv_name:-no NVIDIA card}, ${nv_total:-?} MB, ${nv_used:-?} MB in use at the start, driver ${nv_driver:-?}"
     if command -v vulkaninfo >/dev/null; then
         timeout 15 vulkaninfo --summary 2>/dev/null | grep -E '^\s*(deviceName|driverInfo)\s' | sed 's/^\s*/vulkan /' || true
     fi
