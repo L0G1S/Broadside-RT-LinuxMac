@@ -1850,6 +1850,18 @@ class PlayProton(unittest.TestCase):
 
     _farm = None
 
+    @staticmethod
+    def links_to_all_but(path, left_out, into):
+        """Links in `into` to every program of the folders of `path` but those named in `left_out`; the first
+        folder that has a name wins, as on a PATH. Whether a name is taken is asked of the link itself, not of
+        what it points to: a runner's /usr/bin holds a link that points nowhere, and /bin is the same folder,
+        so the second look at it found the first one's link "not there" and made it again (the first run of
+        these tests on a GitHub runner, 2026-11-30)."""
+        for d in path.split(":"):
+            for f in (Path(d).iterdir() if Path(d).is_dir() else ()):
+                if f.name not in left_out and not os.path.lexists(Path(into) / f.name):
+                    (Path(into) / f.name).symlink_to(f)
+
     def without_the_desktop_tools(self):
         """A PATH of this test's stand-ins and a folder of links to every other program of the real PATH,
         except wmctrl and notify-send: the PC of someone who has neither."""
@@ -1857,11 +1869,16 @@ class PlayProton(unittest.TestCase):
         if cls._farm is None:
             cls._farm = tempfile.TemporaryDirectory()
             self.addClassCleanup(cls._farm.cleanup)
-            for d in os.environ["PATH"].split(":"):
-                for f in (Path(d).iterdir() if Path(d).is_dir() else ()):
-                    if f.name not in ("wmctrl", "notify-send") and not (Path(cls._farm.name) / f.name).exists():
-                        (Path(cls._farm.name) / f.name).symlink_to(f)
+            self.links_to_all_but(os.environ["PATH"], ("wmctrl", "notify-send"), cls._farm.name)
         return f"{self.fake}:{cls._farm.name}"
+
+    def test_a_link_that_points_nowhere_in_a_folder_twice_on_the_path_is_linked_once(self):
+        with tempfile.TemporaryDirectory() as programs, tempfile.TemporaryDirectory() as into:
+            (Path(programs) / "points-nowhere").symlink_to("/nonexistent/program")
+            (Path(programs) / "left-out").write_text("")
+            (Path(programs) / "kept").write_text("")
+            self.links_to_all_but(f"{programs}:{programs}:/nonexistent/folder", ("left-out",), into)
+            self.assertEqual(sorted(os.listdir(into)), ["kept", "points-nowhere"])
 
 if __name__ == "__main__":
     unittest.main()
