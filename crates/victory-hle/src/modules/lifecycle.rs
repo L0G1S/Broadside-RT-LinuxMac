@@ -1049,8 +1049,34 @@ fn close_request(message: u32, wparam: WPARAM, top_level: bool) -> Option<&'stat
     }
 }
 
+/// What the F1 menu's ask for an orderly end does (`victory_gpu::on_end_asked`, set beside the
+/// device's failure report): starts the end as a closed window does, and returns at once.
+///
+/// Thread: the one that presents, inside the present and under its lock. It must not wait
+/// there, and `end_title` without `VICTORY_ORDERLY_END` reads the relocation counters from the
+/// card on its caller's thread: so the end is started from a thread of its own, made here.
+/// Without that switch the end is as it always was and nothing completes the request the menu
+/// wrote (`<file>.asked` stays, and the launcher starts nothing): said here, once.
+#[cfg(windows)]
+pub(crate) fn end_asked(why: &'static str) {
+    if !victory_gpu::quiesce::on() {
+        tracing::warn!("{why}: VICTORY_ORDERLY_END is not set, so the run ends as before and the restart's request is not completed");
+    }
+    let started = std::thread::Builder::new().name("victory-end-asked".into()).spawn(move || end_title(why, Box::new(|| {})));
+    if let Err(e) = started {
+        // (Better an end that may wait a moment for the card than none after the menu said so.)
+        tracing::warn!(error = %e, "{why}: no thread to start the end from; started from the thread that presents");
+        end_title(why, Box::new(|| {}));
+    }
+}
+
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
+///
+/// Threads: the caller's (the title's window thread for a closed window, a title thread for
+/// a new launch, a thread of ours for the F1 menu's ask) only notes the routines and starts
+/// two threads of ours. Whichever of those comes first (the one that runs the title's routines,
+/// or the one that is [`SUSPEND_DEADLINE`]) runs `then` and [`end`] under one lock.
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     static ENDING: AtomicBool = AtomicBool::new(false);
     if ENDING.swap(true, Ordering::SeqCst) {
@@ -1063,7 +1089,14 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         routines = suspend.len(),
         "{why}: suspending the title"
     );
-    victory_gpu::log_defrag_counters();
+    // The read of the relocation counters puts a list on the drawing queue and waits for the card
+    // without a limit. With `VICTORY_ORDERLY_END=1` it must not be able to hold the end, nor
+    // stand on the caller's thread: it is made by the first thread below, ahead of the routines
+    // as here, where the deadline of the second bounds it (`victory_gpu::quiesce`, hole H2).
+    let orderly = orderly();
+    if !orderly {
+        victory_gpu::log_defrag_counters();
+    }
     // Whoever comes first (the routines or the deadline) runs `then`; the
     // other waits for it, so the process never ends halfway through.
     let then = std::sync::Arc::new(Mutex::new(Some(then)));
@@ -1079,6 +1112,9 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     // Not on the calling thread: titles hand the suspend to their window
     // thread and wait for it inside the routine.
     std::thread::spawn(move || {
+        if orderly {
+            victory_gpu::log_defrag_counters();
+        }
         constrain_then_suspend(&constrain, &suspend);
         finish("title suspended");
     });
@@ -1154,14 +1190,69 @@ pub fn wait_for_previous() {
     }
 }
 
+/// `VICTORY_ORDERLY_END=1` (`victory_gpu::quiesce::on`, where it is described): read once.
+fn orderly() -> bool {
+    #[cfg(windows)]
+    {
+        victory_gpu::quiesce::on()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Ends the process. Thread: one of [`end_title`]'s two, under its lock; never the thread that
+/// presents and never a title thread.
 fn end() {
     // A pad left rumbling would run on until it is switched off.
     crate::modules::gameinput::stop_rumble();
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();
+    // With `VICTORY_ORDERLY_END=1` the card is left quiet first; unset, nothing is added. The
+    // doors it closed stay shut until the process is gone.
+    #[cfg(windows)]
+    let _closed = orderly().then(leave_quiet);
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+}
+
+/// The orderly end's part of [`end`] (`VICTORY_ORDERLY_END=1`), after the library's save (which
+/// can wait long for a lock, and during which frames still go) and before `TerminateProcess`:
+///
+/// 1. `victory_gpu::quiesce`: the doors of the card closed, and what is out waited for within
+///    its limits. From here on no frame is submitted or presented.
+/// 2. The log's queue emptied within its limit, so that the lines of this end are in the file.
+/// 3. If the F1 menu asked for a restart: `drained yes|no <ms>` and `end` added to the request,
+///    which is then renamed to its valid name as the last act. `yes` only if 1 and 2 both
+///    held; what follows from `no` is the launcher's to decide. With no request (a closed
+///    window, a time limit) no file is made.
+///
+/// The device is not released and the process still leaves by `TerminateProcess`: a real
+/// release (every reference dropped in order, every thread joined) is a project of its own,
+/// and what this gives is a device nothing of ours is seen to be using when it is left.
+///
+/// Every wait has its limit (`victory_gpu::quiesce::Limits`, 14 s together as first guessed,
+/// under the 30 s of the title's watchdog); a limit that runs out is said and the end goes on.
+/// The request's `drained` line needs the log's answer, so the log is emptied before the two
+/// lines are added: an error of step 3 itself is logged but may not reach the file.
+#[cfg(windows)]
+fn leave_quiet() -> victory_gpu::quiesce::Quiesced<'static> {
+    use victory_gpu::quiesce;
+    let limits = quiesce::Limits::of_this_run();
+    let began = std::time::Instant::now();
+    let closed = quiesce::quiesce(&limits);
+    tracing::info!(log_ms = limits.log.as_millis() as u64, "orderly end: the log's lines are written, then the process ends");
+    let written = victory_core::logging::drain(limits.log);
+    if !written.is_written() {
+        tracing::warn!(step = "the log", "orderly end: the limit ran out at this step; not drained, and the end goes on");
+    }
+    let drained = closed.drained() && written.is_written();
+    if let Err(e) = quiesce::complete_request(drained, began.elapsed()) {
+        tracing::error!(error = %e, "orderly end: the restart's request could not be completed; the launcher finds none and starts nothing");
+    }
+    closed
 }
 
 pub(crate) fn module() -> HleModule {
@@ -1521,6 +1612,348 @@ mod tests {
         for message in [wm::WM_DESTROY, wm::WM_NCDESTROY, wm::WM_SIZE] {
             assert_eq!(close_request(message, wm::SC_CLOSE as usize, true), None);
         }
+    }
+
+    /// What a child of the tests below (this test program again, on one test) is to do.
+    const END_CHILD: &str = "VICTORY_TEST_END_CHILD";
+
+    /// Limits for an end in which nothing is to be waited for: long, so that a slow start of
+    /// the child (its first after a build takes seconds under Wine) is not taken for a limit
+    /// that ran out. The card's, the compiles', the log's, in milliseconds
+    /// (`VICTORY_ORDERLY_END_MS`).
+    const WIDE: [u64; 3] = [3000, 3000, 10_000];
+
+    /// The status a child ends itself with when it is not its end that ends it: its stand-in
+    /// for the title's watchdog.
+    const WATCHDOG: u32 = 77;
+
+    /// The lines a child logs right before its end, when asked to (`lines`): more bytes than a
+    /// pipe takes from a writer nobody reads from, and fewer lines than the log's queue holds.
+    const BURST: u32 = 6000;
+
+    /// A restart's request as the F1 menu writes it (`restart_request` in victory-gpu's
+    /// `host/menu.rs` has the format), made here.
+    const REQUEST: &str = "victory restart 1\nthen play\narg play\narg C:\\\\Game directory\\\\game.exe\narg --restarted\n";
+
+    extern "system" fn never_returns(_: u8, _: *mut c_void) {
+        loop {
+            std::thread::park();
+        }
+    }
+
+    /// The messages of what is logged on a thread while this is its subscriber.
+    struct Heard(std::sync::Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for Heard {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                    if field.name() == "message" {
+                        self.0 = format!("{value:?}");
+                    }
+                }
+            }
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            self.0.lock().unwrap().push(message.0);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// The child: a process that ends as a run does, through [`end_title`] and [`end`], with
+    /// stand-ins for what a run has. `what` names them:
+    /// - always: title threads that never stop when asked and one that never comes to a door;
+    ///   a thread in the place of the title's watchdog, which ends the process with a status
+    ///   of its own if the end has not come when the deadline and the limits have passed (and
+    ///   a margin), so an end that hangs fails its test;
+    /// - `request`: a restart was asked for, as the menu does it;
+    /// - `lines`: the run logs a burst right before its end; with a console that takes it
+    ///   slowly or not at all ([`Console`]) the log's writing thread is behind, or stands, when
+    ///   the end comes;
+    /// - `creation`: a pipeline creation in flight that never ends (the driver's compile);
+    /// - `routine`: a suspend routine of the title's that never returns, so the end is the
+    ///   deadline's;
+    /// - `asking`: what the thread that asks for the end logs while it asks is written to
+    ///   `asking.txt` and not to the log (with `routine`: there is a second to write it in).
+    fn end_as_a_run_does(what: &str) -> ! {
+        let dir = std::env::current_dir().unwrap();
+        victory_core::logging::init("info");
+        let most = SUSPEND_DEADLINE + victory_gpu::quiesce::Limits::of_this_run().together() + Duration::from_millis(1500);
+        std::thread::spawn(move || {
+            std::thread::sleep(most);
+            // SAFETY: ends this test process.
+            unsafe { TerminateProcess(GetCurrentProcess(), WATCHDOG) };
+        });
+        for _ in 0..3 {
+            std::thread::spawn(|| {
+                loop {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+        }
+        std::thread::spawn(|| {
+            loop {
+                std::thread::park();
+            }
+        });
+        if what.contains("request") {
+            std::fs::write(dir.join("restart request.asked"), REQUEST).unwrap();
+            victory_gpu::quiesce::request_written(&dir.join("restart request"));
+        }
+        if what.contains("creation") {
+            let (inside, is) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _creating = victory_gpu::quiesce::creating();
+                inside.send(()).unwrap();
+                loop {
+                    std::thread::park();
+                }
+            });
+            is.recv().unwrap();
+        }
+        if what.contains("routine") {
+            routines().push((usize::MAX, never_returns, 0));
+        }
+        if what.contains("lines") {
+            for n in 0..BURST {
+                tracing::info!(n, "a line of the run, before its end");
+            }
+        }
+        if what.contains("asking") {
+            let heard = std::sync::Arc::new(Mutex::new(Vec::new()));
+            tracing::subscriber::with_default(Heard(heard.clone()), || end_title("a test's end", Box::new(|| {})));
+            std::fs::write(dir.join("asking.txt"), heard.lock().unwrap().join("\n")).unwrap();
+        } else {
+            end_title("a test's end", Box::new(|| {}));
+        }
+        loop {
+            std::thread::park();
+        }
+    }
+
+    /// What becomes of what a child writes to its console (the log's writing thread writes
+    /// every line there before it writes it to the file).
+    enum Console {
+        /// This test program's own: taken as it comes.
+        Taken,
+        /// A pipe nobody reads from for this long, and then to its end: the writing thread
+        /// stands in a write until then.
+        HeldFor(Duration),
+        /// A pipe nobody reads from: the writing thread stands for good.
+        NeverRead,
+    }
+
+    /// Runs `test` again as a child that ends as `what` says, with `VICTORY_ORDERLY_END=1` or
+    /// without, and none of the layer's other variables: its status, its folder (the request,
+    /// if any, `asking.txt` and `run.log`), and its log.
+    fn ended(test: &str, what: &str, orderly: bool, limits: [u64; 3], console: Console) -> (std::process::ExitStatus, tempfile::TempDir, String) {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+        run.arg("--exact").arg(format!("modules::lifecycle::tests::{test}")).current_dir(dir.path());
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("VICTORY_") {
+                run.env_remove(name);
+            }
+        }
+        run.env(END_CHILD, what).env("VICTORY_LOG_FILE", dir.path().join("run.log"));
+        run.env("VICTORY_ORDERLY_END_MS", limits.map(|ms| ms.to_string()).join(","));
+        if orderly {
+            run.env("VICTORY_ORDERLY_END", "1");
+        } else {
+            // Today's end empties no queue: written where they are logged, the lines are
+            // all in the file, and what is not there was not logged.
+            run.env("VICTORY_LOG_SYNC", "1");
+        }
+        if !matches!(console, Console::Taken) {
+            run.stderr(std::process::Stdio::piped());
+        }
+        let mut child = run.spawn().unwrap();
+        if let Console::HeldFor(time) = console {
+            std::thread::sleep(time);
+            let mut taken = Vec::new();
+            let _ = child.stderr.take().unwrap().read_to_end(&mut taken);
+        }
+        let status = child.wait().unwrap();
+        let log = std::fs::read_to_string(dir.path().join("run.log")).unwrap_or_default();
+        (status, dir, log)
+    }
+
+    /// The files of a child's folder but its log and what its asking thread logged.
+    fn left_in(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.retain(|name| name != "run.log" && name != "asking.txt");
+        names.sort();
+        names
+    }
+
+    /// The request a child left under its valid name: what the menu wrote, and the two lines
+    /// the ending thread added, as (`yes` or `no`, milliseconds).
+    fn completed(dir: &std::path::Path) -> (String, u64) {
+        assert_eq!(left_in(dir), ["restart request"], "the request has its valid name and the other is gone");
+        let text = std::fs::read_to_string(dir.join("restart request")).unwrap();
+        let added = text.strip_prefix(REQUEST).unwrap_or_else(|| panic!("the menu's lines are not kept: {text:?}"));
+        let lines: Vec<&str> = added.split_terminator('\n').collect();
+        assert!(added.ends_with('\n') && lines.len() == 2 && lines[1] == "end", "{added:?}");
+        let words: Vec<&str> = lines[0].split(' ').collect();
+        assert!(words.len() == 3 && words[0] == "drained", "{added:?}");
+        (words[1].to_owned(), words[2].parse().unwrap())
+    }
+
+    /// The child was ended by its own end, not by its stand-in for the watchdog.
+    fn ended_itself(status: std::process::ExitStatus, log: &str) {
+        assert_eq!(status.code(), Some(0), "the child was not ended by its end ({WATCHDOG}: the end took longer than its limits allow)\n{log}");
+    }
+
+    /// The log has the end's lines, behind `first`, in the order they were logged and down to
+    /// the last one before the process ended.
+    fn ends_in_order(log: &str, first: &[&str]) {
+        let mut rest = log;
+        let ends = [
+            "a test's end: suspending the title",
+            "orderly end: closing the doors of the card",
+            "pipeline creations",
+            "nothing of ours is left in flight that this process can see",
+            "orderly end: the log's lines are written, then the process ends",
+        ];
+        for line in first.iter().chain(&ends) {
+            let at = rest.find(line).unwrap_or_else(|| panic!("the log has no {line:?} where it belongs:\n{log}"));
+            rest = &rest[at + line.len()..];
+        }
+    }
+
+    /// With the switch and a request: the process ends by its own end within the limits, the
+    /// request has its last lines and its valid name, and the log has the end's lines to the
+    /// last, written before the process was gone.
+    #[test]
+    fn an_orderly_end_completes_the_request_and_ends_within_its_limits() {
+        if let Ok(what) = std::env::var(END_CHILD) {
+            end_as_a_run_does(&what);
+        }
+        let (status, dir, log) = ended("an_orderly_end_completes_the_request_and_ends_within_its_limits", "request", true, WIDE, Console::Taken);
+        ended_itself(status, &log);
+        assert_eq!(completed(dir.path()).0, "yes", "{log}");
+        ends_in_order(&log, &[]);
+        assert!(!log.contains("the limit ran out"), "{log}");
+    }
+
+    /// A creation that never ends: `drained no`, the step named in the log with its limit, and
+    /// the process still ends by its own end within the limits.
+    #[test]
+    fn an_orderly_end_that_does_not_drain_says_so_and_still_ends() {
+        if let Ok(what) = std::env::var(END_CHILD) {
+            end_as_a_run_does(&what);
+        }
+        let limits = [WIDE[0], 500, WIDE[2]];
+        let (status, dir, log) = ended("an_orderly_end_that_does_not_drain_says_so_and_still_ends", "request creation", true, limits, Console::Taken);
+        ended_itself(status, &log);
+        let (drained, ms) = completed(dir.path());
+        assert_eq!(drained, "no", "{log}");
+        assert!(ms >= limits[1], "back before the limit: {ms} ms");
+        let named = log.lines().find(|line| line.contains("the limit ran out at this step")).unwrap_or_else(|| panic!("no step is named:\n{log}"));
+        assert!(named.contains("pipeline creations"), "{named}");
+        assert!(log.contains("orderly end: not drained"), "{log}");
+    }
+
+    /// With the switch and no request (a closed window, a time limit): the same end, and no
+    /// file is made.
+    #[test]
+    fn an_orderly_end_nobody_asked_a_restart_of_makes_no_file() {
+        if let Ok(what) = std::env::var(END_CHILD) {
+            end_as_a_run_does(&what);
+        }
+        let (status, dir, log) = ended("an_orderly_end_nobody_asked_a_restart_of_makes_no_file", "", true, WIDE, Console::Taken);
+        ended_itself(status, &log);
+        assert_eq!(left_in(dir.path()), [""; 0]);
+        ends_in_order(&log, &[]);
+    }
+
+    /// A suspend routine of the title's that never returns: the deadline's thread makes the
+    /// same orderly end, and the request is completed. The thread that asked for the end read
+    /// no counters while it asked (it logged that the title is being suspended, and no more):
+    /// the read is made by a thread of the end's own, whose line is in the log.
+    #[test]
+    fn an_orderly_end_comes_from_the_deadline_and_its_asking_thread_reads_no_counters() {
+        if let Ok(what) = std::env::var(END_CHILD) {
+            end_as_a_run_does(&what);
+        }
+        let (status, dir, log) =
+            ended("an_orderly_end_comes_from_the_deadline_and_its_asking_thread_reads_no_counters", "request routine asking", true, WIDE, Console::Taken);
+        ended_itself(status, &log);
+        assert_eq!(completed(dir.path()).0, "yes", "{log}");
+        assert!(log.contains("title did not finish suspending in time"), "{log}");
+        assert_eq!(std::fs::read_to_string(dir.path().join("asking.txt")).unwrap(), "a test's end: suspending the title");
+        assert!(log.contains("counters, no device to read the waits"), "{log}");
+    }
+
+    /// The log's queue is waited for: with a console that takes nothing for a second and a
+    /// half, the writing thread stands in a write, with a burst of the run's lines and the
+    /// end's own behind it, when the end comes. The end waits (its limit for the log is long
+    /// here), and when the console is read the file gets every line down to the last before
+    /// the process ends, and the request says `yes`.
+    #[test]
+    fn an_orderly_end_waits_for_the_logs_lines() {
+        if let Ok(what) = std::env::var(END_CHILD) {
+            end_as_a_run_does(&what);
+        }
+        let held = Console::HeldFor(Duration::from_millis(1500));
+        let (status, dir, log) = ended("an_orderly_end_waits_for_the_logs_lines", "request lines", true, WIDE, held);
+        ended_itself(status, "");
+        assert_eq!(completed(dir.path()).0, "yes");
+        assert_eq!(log.matches("a line of the run, before its end").count(), BURST as usize, "lines of the run are missing");
+        ends_in_order(&log, &[format!("a line of the run, before its end n={}", BURST - 1).as_str()]);
+    }
+
+    /// A console nobody reads: the log's queue cannot be emptied, its limit runs out, the
+    /// request says `no`, and the process still ends by its own end within the limits.
+    #[test]
+    fn an_orderly_end_whose_log_stands_says_no_and_still_ends() {
+        if let Ok(what) = std::env::var(END_CHILD) {
+            end_as_a_run_does(&what);
+        }
+        let limits = [WIDE[0], WIDE[1], 300];
+        let (status, dir, _) = ended("an_orderly_end_whose_log_stands_says_no_and_still_ends", "request lines", true, limits, Console::NeverRead);
+        ended_itself(status, "");
+        let (drained, ms) = completed(dir.path());
+        assert_eq!(drained, "no");
+        assert!(ms >= limits[2], "back before the limit: {ms} ms");
+    }
+
+    /// Without the switch the end is today's: nothing is closed or waited for (a creation in
+    /// flight is not, though the limits would say so in the request), the request the menu
+    /// wrote is left as it was under the name that is not valid, the counters are read on
+    /// the thread that asked for the end, as always, and the log, written where it is logged,
+    /// has the end's line of always and none of the orderly end's.
+    #[test]
+    fn without_the_switch_the_end_is_as_it_was() {
+        if let Ok(what) = std::env::var(END_CHILD) {
+            end_as_a_run_does(&what);
+        }
+        let (status, dir, log) = ended("without_the_switch_the_end_is_as_it_was", "request creation routine asking", false, [3000, 500, 3000], Console::Taken);
+        ended_itself(status, &log);
+        assert_eq!(left_in(dir.path()), ["restart request.asked"]);
+        assert_eq!(std::fs::read_to_string(dir.path().join("restart request.asked")).unwrap(), REQUEST);
+        let asking = std::fs::read_to_string(dir.path().join("asking.txt")).unwrap();
+        let asking: Vec<&str> = asking.lines().collect();
+        assert!(asking.len() >= 2 && asking[0] == "a test's end: suspending the title" && asking.last().unwrap().contains("counters"), "{asking:?}");
+        assert!(log.contains("title did not finish suspending in time; ending the title"), "{log}");
+        assert!(!log.contains("orderly end"), "{log}");
     }
 }
 
