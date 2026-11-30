@@ -31,6 +31,8 @@
 #   --no-input-method   Wine's X11 input method set aside in the prefix (see below)
 #   --proton-log        Proton's log, filtered, into the log folder
 #   --fetch             get NVIDIA's DLSS files into the prefix where they are missing
+#   --close-on-fault    at the first stop sign (below) ask the title's window to close, once
+#   --minutes <N>       ask the same after N minutes (1 to 1440), whether or not a sign came
 #   --tool <words>      run `victory.exe <words>` in the same environment, for example --tool config;
 #                       takes all that follows it, so it goes last (after --dry-run too)
 #   --dry-run           print what would be run and set, and do nothing
@@ -38,7 +40,16 @@
 # Differences from PLAY.cmd: nothing is asked, choices are not remembered, and what F1 saved is
 # left in its file (it goes over the options here, as it does for `victory play`; --set goes over
 # it). The title's folder is only read. A run is never ended by force from here: Ctrl+C and a closed
-# terminal do not reach it, and it ends from its own window.
+# terminal do not reach it, and it ends from its own window. Nothing is killed: --close-on-fault and
+# --minutes only ask, as a click on the window's close button does, once, and a title that does not
+# answer goes on. They need wmctrl (and a window it can list: X or XWayland); without it they are
+# refused at the start. The window asked is one that was not there before the start and whose
+# process' command line holds victory.exe's file name, and no other.
+#
+# While the run goes, every 5 seconds the kernel's log since the start is read for the stop signs
+# below. The first time one is there it is said here and, where notify-send is installed, shown as
+# a critical notice; the run is left alone unless --close-on-fault is given. The reading ends with
+# the run and leaves no process behind.
 #
 # Ends with the program's own status, or with 3 where that was 0 and the kernel logged, during the
 # run, an Xid, a failed mapping of the card's memory or an out-of-memory kill: such a run has failed.
@@ -55,7 +66,7 @@ repo=$(dirname "$here")
 game= victory= prefix=${XDG_DATA_HOME:-$HOME/.local/share}/victory-proton/prefix proton= runner=
 res=1440 width= series_s= window= dlss=quality rr=1 fg=ready hdr= hdr_white=203 fps=1000 ui=band
 reflex=boost speed=1 card=auto budget= dxc= plain= null_sink= no_im= proton_log= fetch= dry=
-precompile= every= tool=()
+precompile= every= close_on_fault= minutes= tool=()
 sets=()
 
 need() { [[ $# -ge 2 && -n $2 ]] || die "$1 needs a value"; }
@@ -89,6 +100,8 @@ while (($#)); do
         --proton-log) proton_log=1 ;;
         --fetch) fetch=1 ;;
         --dry-run) dry=1 ;;
+        --close-on-fault) close_on_fault=1 ;;
+        --minutes) need "$@"; minutes=$2; shift ;;
         --precompile) precompile=1; if [[ ${2:-} == all ]]; then every=1; shift; fi ;;
         --tool) shift; (($#)) || die "--tool needs a command"; tool=("$@"); break ;;
         -h|--help) sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed -E '$d; s/^# ?//'; exit 0 ;;
@@ -117,6 +130,12 @@ if [[ -n $width ]]; then
     [[ $res == 1440 ]] || die "--width is a size of its own: no --res with it"
 fi
 [[ -z $budget ]] || whole --vram-budget "$budget" 2048 999999
+[[ -z $minutes ]] || whole --minutes "$minutes" 1 1440
+# the window is asked to close through wmctrl and nothing else: no signal is ever sent to the run, so
+# without it the options cannot be kept, and a run that was meant to end by itself would go on
+if [[ -n $close_on_fault || -n $minutes ]]; then
+    command -v wmctrl >/dev/null || die "--close-on-fault and --minutes ask the title's window to close through wmctrl, which is not installed (nothing here ends a run by force)"
+fi
 for s in "${sets[@]}"; do [[ $s =~ ^VICTORY_[A-Z0-9_]+= ]] || die "--set takes VICTORY_NAME=value, not: $s"; done
 
 # ---- the files ----
@@ -298,6 +317,8 @@ if [[ -n $dry ]]; then
     for i in "${!env_names[@]}"; do printf 'env %s=%s\n' "${env_names[$i]}" "${env_values[$i]}"; done
     printf 'run %s\n' "${run[*]}"
     for a in "${program[@]}"; do printf 'arg %s\n' "$a"; done
+    [[ -z $close_on_fault ]] || printf 'close on the first stop sign: asks once the window of a process that holds %s, new since the start\n' "${victory##*/}"
+    [[ -z $minutes ]] || printf 'close after %s minutes: asks once the window of a process that holds %s, new since the start\n' "$minutes" "${victory##*/}"
     exit 0
 fi
 
@@ -317,6 +338,10 @@ free_kb=$(df -Pk "$(dirname "$prefix")" 2>/dev/null | awk 'NR == 2 {print $4}' |
 [[ ! $free_kb =~ ^[0-9]+$ ]] || ((free_kb >= 20 * 1024 * 1024)) || warn "less than 20 GB of disk are free where the prefix is"
 kernel_log=1
 journalctl -k -n 1 -q >/dev/null 2>&1 || { kernel_log=; warn "the kernel's log cannot be read: an Xid or an out-of-memory kill will not be seen"; }
+[[ -z $close_on_fault || -n $kernel_log ]] || die "--close-on-fault needs the kernel's log, which cannot be read (the systemd-journal group may)"
+if [[ -n $close_on_fault || -n $minutes ]]; then
+    wmctrl -lp >/dev/null 2>&1 || die "wmctrl cannot list windows here (it needs X or XWayland): --close-on-fault and --minutes cannot find the title's window"
+fi
 # the title freezes on loading without a playback device (issue 305)
 sink_module=
 unload_sink() { [[ -z $sink_module ]] || pactl unload-module "$sink_module" >/dev/null 2>&1 || true; }
@@ -385,24 +410,6 @@ masked() { local s=$1; s=${s//"$game_dir"/<the title\'s folder>}; s=${s//"$(winp
 } > "$record"
 
 # ---- the run ----
-inhibit=()
-# Wine's power requests do not reach the desktop: the screen blanked with a pad in hand
-if command -v systemd-inhibit >/dev/null; then
-    inhibit=(systemd-inhibit --what=idle:sleep --who=play-proton --why="a run" --mode=block)
-fi
-say "starting; its log goes to $logs"
-say "end it from its own window: Ctrl+C and closing this terminal do not end it"
-# In a session of its own, where what is typed in this terminal does not reach it. To ignore the
-# signals here is not enough: systemd-inhibit sets their handling back to the default for what it
-# starts, so Ctrl+C ended Proton in the middle of its work on the card. Runs ended like that were
-# followed by an Xid that took a restart of the PC.
-trap '' INT HUP PIPE
-status=0
-setsid --wait "${inhibit[@]}" "${run[@]}" "${program[@]}" || status=$?
-trap - INT
-say "ended with status $status"
-
-# ---- what the kernel said meanwhile ----
 # what of the kernel's lines on its input means a failed run, on one line; nothing where nothing does.
 # A failed mapping of the card's memory is among them: it came about three minutes before the Xid in
 # both of two runs that had one, and in neither of two that had none.
@@ -419,6 +426,99 @@ signs() {
     local IFS=,
     echo "${found[*]}"
 }
+
+# Beside the run, in a process of its own, every 5 seconds: the kernel's log since the start through
+# `signs`, and the clock. It reads from a pipe that only this script holds the writing end of, and
+# waits on it for the 5 seconds: when this script closes its end after the run (or dies), the read
+# ends at once and so does the loop, with no signal sent to anybody and no sleep left over. The
+# run does not get that end (see where it is started). Nothing it calls can stop the run: the most
+# it does is ask a window to close, through wmctrl, once.
+# Every 5 seconds is the most often the log is read; each read is of one `journalctl` call that is
+# given 20 seconds to answer.
+tick=5
+told= asked=
+window_before=
+watch() {
+    local t0 now found got why id pid cmd seen name=${victory##*/} noted=
+    t0=$(date +%s)
+    while :; do
+        # 0: a line came (none is ever sent), 1: the end of the pipe, over 128: the 5 seconds went by
+        got=0
+        read -r -t "$tick" _ || got=$?
+        ((got > 128)) || exit 0
+        why=
+        if [[ -n $kernel_log ]]; then
+            found=$(timeout 20 journalctl -k --since "$started" --no-pager --no-hostname -q 2>/dev/null | signs || true)
+            if [[ -n $found ]]; then
+                if [[ -z $told ]]; then
+                    told=1
+                    say "a stop sign in the kernel's log while the run goes: $found"
+                    ! command -v notify-send >/dev/null || timeout 10 notify-send -u critical "play-proton: stop sign" "$found" >/dev/null 2>&1 || true
+                fi
+                [[ -z $close_on_fault ]] || why="a stop sign came"
+            fi
+        fi
+        now=$(date +%s)
+        if [[ -n $minutes ]] && ((now - t0 >= minutes * 60)); then why=${why:-"$minutes minutes have gone"}; fi
+        [[ -n $why && -z $asked ]] || continue
+        # only a window that was not there before the start and belongs to a process that holds the
+        # program's file name: another program's window, or an old one of the same, is not asked.
+        # Asked once: when it has been asked of one window, whether wmctrl took it or not, that is all.
+        # While there is no such window (the title is still loading) it is looked for again.
+        seen=
+        while read -r id _ pid _; do
+            [[ -n $id ]] || continue
+            [[ $'\n'$window_before$'\n' != *$'\n'$id$'\n'* ]] || continue
+            [[ $pid =~ ^[1-9][0-9]*$ ]] || continue
+            cmd=$({ tr '\0' ' ' < "/proc/$pid/cmdline"; } 2>/dev/null || true)
+            [[ $cmd == *"$name"* ]] || continue
+            seen=1
+            if timeout 10 wmctrl -i -c "$id" >/dev/null 2>&1; then
+                say "$why: asked the window $id to close (nothing is ended by force)"
+            else
+                warn "$why: wmctrl could not ask the window $id to close"
+            fi
+        done < <(timeout 10 wmctrl -lp 2>/dev/null || true)
+        if [[ -n $seen ]]; then
+            asked=1
+        elif [[ -z $noted ]]; then
+            noted=1
+            say "$why: no window of the title is there to ask yet; it is looked for again every $tick seconds"
+        fi
+    done
+}
+
+say "starting; its log goes to $logs"
+say "end it from its own window: Ctrl+C and closing this terminal do not end it"
+inhibit=()
+# Wine's power requests do not reach the desktop: the screen blanked with a pad in hand
+if command -v systemd-inhibit >/dev/null; then
+    inhibit=(systemd-inhibit --what=idle:sleep --who=play-proton --why="a run" --mode=block)
+fi
+# In a session of its own, where what is typed in this terminal does not reach it. To ignore the
+# signals here is not enough: systemd-inhibit sets their handling back to the default for what it
+# starts, so Ctrl+C ended Proton in the middle of its work on the card. Runs ended like that were
+# followed by an Xid that took a restart of the PC.
+trap '' INT HUP PIPE
+watcher=
+if [[ -n $kernel_log || -n $minutes ]]; then
+    [[ -z $close_on_fault && -z $minutes ]] || window_before=$(wmctrl -lp | awk '{print $1}')
+    exec {gate}> >(watch)
+    watcher=$!
+else
+    exec {gate}>/dev/null
+fi
+status=0
+# {gate}>&- : the run must not hold the end of the pipe the watcher waits on, or it would not end
+# with the run where something of Wine's outlives it
+setsid --wait "${inhibit[@]}" "${run[@]}" "${program[@]}" {gate}>&- || status=$?
+trap - INT
+exec {gate}>&-
+[[ -z $watcher ]] || wait "$watcher" 2>/dev/null || true
+say "ended with status $status"
+
+# ---- what the kernel said meanwhile ----
+# (signs, which reads it, is above: the run's own watcher uses it too)
 bad=
 if [[ -n $kernel_log ]]; then
     kernel=$logs/kernel-$stamp.txt
