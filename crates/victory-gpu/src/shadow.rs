@@ -5969,6 +5969,19 @@ pub(crate) fn live_copies() -> [u64; 2] {
     [LIVE[0].load(Ordering::Relaxed), LIVE[1].load(Ordering::Relaxed)]
 }
 
+/// For `VICTORY_MEMORY_LINES` ([`crate::memory_lines`]): the bytes alive of the
+/// card sides of copies of title buffers (the copies', the windows' and the
+/// arenas'), and of the hashes kept on the card for the ones that have a
+/// "before" twin. Counters kept in every build; no lock.
+pub(crate) fn card_side_bytes() -> [u64; 2] {
+    [
+        CARD_BYTES[0].load(Ordering::Relaxed)
+            + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
+            + ARENA_CARD_BYTES.load(Ordering::Relaxed),
+        CARD_BYTES[1].load(Ordering::Relaxed),
+    ]
+}
+
 /// For the memory line: host copies alive and their bytes, of them the
 /// windows of memory outside buffers and their bytes, and the snapshot
 /// buffers kept for reuse and the bytes they reserve.
