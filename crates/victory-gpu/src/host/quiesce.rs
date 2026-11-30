@@ -34,7 +34,7 @@
 //! |---|------|-----|-------|---------|
 //! | 1 | `Host.presenter` | taken and kept | card | P1: every present, the swap chain's work on the drawing queue |
 //! | 2 | `Host.submitted` | taken and kept | card | S1, S2, S5, S9, S19: every submission through `Host::submit`; S27, the tile mappings its steps make |
-//! | 3 | `SENDS`: published submissions sent | waited for | card | H4 (S4, S6): the split sender takes no lock |
+//! | 3 | handed to a sender: `SENDS` sent, then the send thread idle | waited for, each | card | H4 (S4, S6) and H3 (S3): neither sender takes a lock |
 //! | 4 | `LINE` empty and not settling | waited for on `LINE_LANDED` | card | H1 (S7, S8): the relay never takes `submitted` |
 //! | 5 | `QUEUE_ORDER` | taken and kept | card | S8 once more: a relay whose line did not land in time |
 //! | 6 | `ASIDE.state` | taken and kept | card | H6 (S25, S26): the new-memory barrier's copy queue |
@@ -53,8 +53,8 @@
 //! under `submitted` by the frame path).
 //!
 //! Why the order cannot deadlock with the frame path: steps 1 and 2 are the present's own order.
-//! The waits of 3 and 4 are made holding `submitted`, as `Host::settle` makes them: the threads
-//! waited for take neither lock. `QUEUE_ORDER` comes only after the line (the relay wants it to
+//! The waits of 3 and 4 are made holding `presenter` and `submitted`, as the present and
+//! `Host::settle` make them: the threads waited for take neither lock. `QUEUE_ORDER` comes only after the line (the relay wants it to
 //! land, so taken before, the closer would wait for a landing it prevents). `ASIDE.state` is a
 //! leaf: under it only the device and its copy queue are called. The gates close after the locks
 //! are held: closed before, a thread that holds `presenter` or `submitted` could come to a gate and
@@ -67,6 +67,10 @@
 //!   so that a line that did not land in time can put nothing more on the drawing queue. With
 //!   `VICTORY_RELAY=0` there is no relay; flights still in the line are run by the card (step 9
 //!   waits for that) and their copy back into title memory, CPU work, is dropped with the process.
+//! - The submitting thread of ours (`victory-submit`: `VICTORY_THIN=1` of the launchers'
+//!   settings, or `VICTORY_ASYNC_SUBMIT=1`) sends and presents through the same two locks, so
+//!   steps 1 and 2 stop it as they stop a title thread. What it holds queued and has not sent is
+//!   never sent: dropped, not in flight.
 //! - H2, the relocation counters' read (`Host::read_defrag_counters`): moved and gated. With the
 //!   switch `end_title` no longer calls it on its caller's thread (the title's window thread, or
 //!   the presenting thread) but on the first of its own two threads, where the other one's
@@ -75,10 +79,14 @@
 //! - H5, creations: a count of creations in flight with entry refused once the closing has begun
 //!   ([`creating`]), at the places every pipeline of the title passes: the library's load and the
 //!   driver's create in `library::pipeline` (C1 to C3 and the twin, on a worker or inline on a
-//!   title's recording thread), the retry (C4) and the root signature (C5); and at the first-use
-//!   passes that are on by default or in the launcher's settings (C7 to C10, C13, C14, C16 to C19,
-//!   C21). Entered after the compile permit, so a compile that waits for memory is not counted,
-//!   and when it gets its permit after the closing it stands at the gate and never starts.
+//!   title's recording thread), the retry (C4) and the root signature (C5); at the root
+//!   signatures that give the static samplers their places (C6, `pipeline/samplers.rs`); and at
+//!   the first-use passes that are on by default or in the launchers' settings (C7 to C10, C13,
+//!   C14, C16 to C19, C21). Entered after the compile permit, so a compile that waits for memory
+//!   is not counted, and when it gets its permit after the closing it stands at the gate and
+//!   never starts. (C6 is on by default, `VICTORY_SAMPLER_ORDER`: the inventory had it under the
+//!   sampler table's switch, which makes nothing of its own. That switch only changes the form
+//!   of the title's root signatures, and every launcher sets it.)
 //! - H6, the new-memory barrier: not a hole, its lock exists and is taken (step 6). Its copy
 //!   queue needs no fence: whoever held the lock waited for its own work before letting go.
 //! - H7, the neutral texture's one-time pass on a queue of its own: counted through the gate of
@@ -87,16 +95,19 @@
 //!   (`victory play`), so they are covered as defaults are: an upload worker's copy is counted
 //!   through the gate of step 8 (it waits for its own fence inside), and the card-awake thread's
 //!   sends pass the same gate without ever standing at it, its queue kept for a fence in step 9.
-//! - H3, the send thread (`VICTORY_SEND_THREAD=1`): every job's fence value is signalled by that
-//!   thread alone and its flight is in the line, so step 4 covers it; without the relay it is not
-//!   covered and said so ([`not_covered`]).
+//! - H3, the send thread (`VICTORY_SEND_THREAD=1`, which the launchers' fast settings have): it
+//!   takes no lock, so it is waited for, in step 3, until it has sent all that was handed over
+//!   (`send_thread::idle`); nothing more is handed over once `submitted` is held. Its jobs'
+//!   flights are in the line too, so with the relay step 4 waits for them a second time.
 //! - H4, the split sender: step 3. The upload queue (`VICTORY_UPLOAD_QUEUE`) is sent to under
 //!   the doors or by the split sender, and the drawing queue waits on its fence: steps 3 and 9.
-//! - H8, H9 and the rest that is off by default: said in the log when the switch is on, and the
-//!   result is then "not drained" rather than a claim ([`not_covered`]). The image's threads and
-//!   queue, the in-place probe's census, the sampler table's root signature; the hardware ray
-//!   tracing's first making (a queue and four passes of its own at the start, `rt.rs`) while it is
-//!   not seen to be over. The fences of H9's CPU signallers are waited for by the drawing queue:
+//! - H8, H9 and the rest that is off by default and that no launcher of the tree sets: said in
+//!   the log when the switch is on, and the result is then "not drained" rather than a claim
+//!   ([`not_covered`]; a test reads the launchers' texts and fails when one of them passes a
+//!   switch named there). The image's threads and queue, the in-place probe's census; the
+//!   hardware ray tracing's first making (a queue and four passes of its own at the start,
+//!   `rt.rs`) while it is not seen to be over: a start without a ray tracing choice never meets
+//!   that, and one with it only until the first making is done, or for good where it failed. The fences of H9's CPU signallers are waited for by the drawing queue:
 //!   if they stop, step 9 meets its limit and says so.
 //!
 //! # A thread at a gate
@@ -117,7 +128,9 @@
 //! - what the libraries do by themselves: Streamline's and FidelityFX's frame generation, which
 //!   put work on the drawing queue or on queues of their own after `Present` has returned, and
 //!   the driver's compile and cache threads;
-//! - the first-use pass of the upscaler's fallback, in a file this change left alone;
+//! - the first-use pass of the upscaler's fallback, in a file this change left alone: it is made
+//!   on a recording thread the first time DLSS takes no upscaling on a context made smaller than
+//!   asked, and its caller only queues the work for that thread, so a gate there counts nothing;
 //! - calls that only make or free the card's memory on a title's thread: they put nothing on a
 //!   queue, and their wait for the mapping is the barrier of step 6;
 //! - the library's store of a pipeline just made and its periodic save: calls into the driver
@@ -232,6 +245,7 @@ pub mod step {
     pub const PRESENT: &str = "the present's lock";
     pub const SUBMISSION: &str = "the submission lock";
     pub const SENDS: &str = "published submissions sent";
+    pub const SEND_THREAD: &str = "the send thread idle";
     pub const LINE: &str = "the relay's line landed";
     pub const ORDER: &str = "the queue's order";
     pub const BARRIER: &str = "the new-memory barrier";
@@ -285,16 +299,16 @@ impl<T> Door for Mutex<T> {
 
 /// Something already handed over that finishes by itself: waited for within the limit, never
 /// pushed.
-trait Handed {
+pub(super) trait Handed {
     fn done_by(&self, until: Instant) -> bool;
 }
 
 /// A state behind a lock, told on a condition variable when it moves: handed over and done when
 /// `done` says so of it.
-struct Told<'a, T> {
-    state: &'a Mutex<T>,
-    moved: &'a Condvar,
-    done: fn(&T) -> bool,
+pub(super) struct Told<'a, T> {
+    pub(super) state: &'a Mutex<T>,
+    pub(super) moved: &'a Condvar,
+    pub(super) done: fn(&T) -> bool,
 }
 
 impl<T> Handed for Told<'_, T> {
@@ -513,6 +527,8 @@ struct Card<'a> {
     submitted: &'a dyn Door,
     /// `None`: nothing was ever published.
     sends: Option<Box<dyn Handed + 'a>>,
+    /// `None`: no send thread in this run.
+    send_thread: Option<Box<dyn Handed + 'a>>,
     /// `None`: no relay in this run.
     line: Option<Box<dyn Handed + 'a>>,
     order: &'a dyn Door,
@@ -632,6 +648,7 @@ fn close<'a>(parts: Parts<'a>, limits: &Limits) -> Quiesced<'a> {
             closed.lock(step::PRESENT, card.presenter, card_until);
             closed.lock(step::SUBMISSION, card.submitted, card_until);
             closed.wait(step::SENDS, card.sends.as_deref().ok_or("nothing was ever published (VICTORY_SUBMIT_SPLIT)"), card_until);
+            closed.wait(step::SEND_THREAD, card.send_thread.as_deref().ok_or("there is no send thread in this run (VICTORY_SEND_THREAD)"), card_until);
             closed.wait(step::LINE, card.line.as_deref().ok_or("there is no relay in this run (VICTORY_RELAY=0)"), card_until);
             closed.lock(step::ORDER, card.order, card_until);
             closed.lock(step::BARRIER, card.barrier, card_until);
@@ -651,22 +668,22 @@ fn close<'a>(parts: Parts<'a>, limits: &Limits) -> Quiesced<'a> {
     closed
 }
 
-/// Switches, off by default and not among the launcher's settings, whose threads put work on a
-/// queue of their own or make pipelines where this file has no gate (the inventory's H8 and the
-/// creations C6, C12, C20): with one of them on, the end says so and is not called drained.
+/// Switches whose threads put work on a queue of their own or make pipelines where this file
+/// has no gate (the inventory's H8 and the creations C12 and C20): with one of them on, the end
+/// says so and is not called drained. Off by default, all of them, and set by no launcher of the
+/// tree: a switch a launcher passes must not be named here, or no start through that launcher
+/// could ever end drained and be started again (the sampler table's switch stood here once,
+/// which every launcher sets and which makes nothing; the test
+/// `no_switch_a_launcher_passes_is_left_not_covered` reads the launchers and holds this).
 const NOT_COVERED: &[(&str, &str)] = &[
     ("VICTORY_IMAGE", "the image's threads, passes and copy queue"),
     ("VICTORY_IMAGE_PROBE", "the image probe's rounds on its copy queue"),
     ("VICTORY_INPLACE_PROBE", "the in-place probe's census on a queue of its own"),
-    ("VICTORY_PIPELINE_SAMPLER_TABLE", "the sampler table's root signature"),
 ];
 
 /// What is on in this run and not covered by [`quiesce`], each with its reason.
 fn not_covered() -> Vec<String> {
     let mut found: Vec<String> = NOT_COVERED.iter().filter(|(switch, _)| crate::switch::on(switch)).map(|(switch, what)| format!("{what} ({switch})")).collect();
-    if super::send_thread::on() && !super::relay() {
-        found.push("the send thread's jobs, with no relay whose line would show them sent (VICTORY_SEND_THREAD, VICTORY_RELAY=0)".to_owned());
-    }
     if crate::rt::mode() != crate::rt::Mode::Off && !crate::rt::working() {
         found.push("the hardware ray tracing's first making, not seen to be over (VICTORY_RT_HW)".to_owned());
     }
@@ -700,7 +717,8 @@ pub fn quiesce(limits: &Limits) -> Quiesced<'static> {
             let done = |line: &super::Line| line.line.is_empty() && !line.settling;
             Box::new(Told { state: &super::LINE, moved: &super::LINE_LANDED, done }) as Box<dyn Handed>
         });
-        Card { presenter: &host.presenter, submitted: &host.submitted, sends, line, order: &super::QUEUE_ORDER, barrier: &super::ASIDE.state, queues }
+        let send_thread = super::send_thread::on().then(super::send_thread::idle);
+        Card { presenter: &host.presenter, submitted: &host.submitted, sends, send_thread, line, order: &super::QUEUE_ORDER, barrier: &super::ASIDE.state, queues }
     });
     tracing::info!(
         door_and_card_ms = limits.door_and_card.as_millis() as u64,
@@ -813,6 +831,9 @@ mod tests {
         /// Published, sent.
         sends: Mutex<(u64, u64)>,
         sends_moved: Condvar,
+        /// Handed to the send thread, done by it.
+        jobs: Mutex<(u64, u64)>,
+        jobs_moved: Condvar,
         line: Mutex<Line>,
         flown: Condvar,
         landed: Condvar,
@@ -835,6 +856,8 @@ mod tests {
                 submitted: Mutex::new(0),
                 sends: Mutex::new((0, 0)),
                 sends_moved: Condvar::new(),
+                jobs: Mutex::new((0, 0)),
+                jobs_moved: Condvar::new(),
                 line: Mutex::new(Line::default()),
                 flown: Condvar::new(),
                 landed: Condvar::new(),
@@ -856,6 +879,7 @@ mod tests {
                     presenter: &self.presenter,
                     submitted: &self.submitted,
                     sends: Some(Box::new(Told { state: &self.sends, moved: &self.sends_moved, done: |sends: &(u64, u64)| sends.0 == sends.1 })),
+                    send_thread: Some(Box::new(Told { state: &self.jobs, moved: &self.jobs_moved, done: |jobs: &(u64, u64)| jobs.0 == jobs.1 })),
                     line: Some(Box::new(Told { state: &self.line, moved: &self.landed, done: |line: &Line| line.flights.is_empty() && !line.settling })),
                     order: &self.order,
                     barrier: &self.barrier,
@@ -967,7 +991,7 @@ mod tests {
         in_time(&closed);
         let names: Vec<&str> = closed.steps().iter().map(|s| s.name).collect();
         use step::*;
-        assert_eq!(names, [PRESENT, SUBMISSION, SENDS, LINE, ORDER, BARRIER, BESIDE, DRAWING, CREATIONS]);
+        assert_eq!(names, [PRESENT, SUBMISSION, SENDS, SEND_THREAD, LINE, ORDER, BARRIER, BESIDE, DRAWING, CREATIONS]);
         assert!(closed.steps().iter().all(|s| s.how == How::Done), "{:?}", closed.steps());
     }
 
@@ -985,7 +1009,7 @@ mod tests {
             });
             let closed = went(rig, SHORT);
             given_up(&closed, name, SHORT.door_and_card);
-            assert_eq!(closed.steps().len(), 9);
+            assert_eq!(closed.steps().len(), 10);
             assert_eq!(step_of(&closed, step::CREATIONS).how, How::Done);
             drop(free);
         }
@@ -1041,6 +1065,25 @@ mod tests {
         let closed = went(rig, LONG);
         in_time(&closed);
         assert!(step_of(&closed, step::SENDS).waited >= Duration::from_millis(40), "{:?}", closed.steps());
+    }
+
+    /// Jobs the send thread never sends cost the limit and are named; sent, they are waited
+    /// for, with the present's and the submission lock held as their callers hold them.
+    #[test]
+    fn a_send_thread_that_never_gets_idle_is_given_up_and_an_idle_one_waited_for() {
+        let rig = Rig::new();
+        *rig.jobs.lock().unwrap() = (5, 4);
+        let closed = went(rig, SHORT);
+        given_up(&closed, step::SEND_THREAD, SHORT.door_and_card);
+        assert_eq!(step_of(&closed, step::SUBMISSION).how, How::Done);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            rig.jobs.lock().unwrap().1 = 5;
+            rig.jobs_moved.notify_all();
+        });
+        let closed = went(rig, LONG);
+        in_time(&closed);
+        assert!(step_of(&closed, step::SEND_THREAD).waited >= Duration::from_millis(40), "{:?}", closed.steps());
     }
 
     /// Work beside the doors (a pass on a queue of its own that waits for its own fence): one
@@ -1203,9 +1246,10 @@ mod tests {
 
     /// The closer against a frame path that runs: stand-in threads that take the locks as the
     /// inventory's section 6 has them (the present: `presenter` then `submitted`; a submission:
-    /// `submitted`, then the queue's order, and at times a settle that waits for the line with
-    /// `submitted` held; the relay: the line, then the queue's order alone to send its fetch,
-    /// never `submitted`; a thread making card memory: the barrier). Closed in any other order
+    /// `submitted`, then the queue's order, its lists handed to the send thread, and at times a
+    /// settle that waits for the line with `submitted` held; the send thread: no lock but its
+    /// own; the relay: the line, then the queue's order alone to send its fetch, never
+    /// `submitted`; a thread making card memory: the barrier). Closed in any other order
     /// the closer and one of them wait for each other, a wait of the closer's meets its limit
     /// and this fails: by its own limits, and by this test's own time if a wait had none.
     #[test]
@@ -1231,6 +1275,8 @@ mod tests {
                 let mut submitted = rig.submitted.lock().unwrap();
                 *submitted += 1;
                 *rig.order.lock().unwrap() += 1;
+                rig.jobs.lock().unwrap().0 += 1;
+                rig.jobs_moved.notify_all();
                 rig.fly(*submitted);
                 if submitted.is_multiple_of(4) {
                     let mut line = rig.line.lock().unwrap();
@@ -1240,6 +1286,21 @@ mod tests {
                 }
                 drop(submitted);
                 std::thread::sleep(Duration::from_micros(200));
+            }
+        }));
+        // the send thread: sends what was handed over, under no lock but its own
+        frame_path.push(std::thread::spawn(move || {
+            while !rig.stop.load(Ordering::SeqCst) {
+                let mut jobs = rig.jobs.lock().unwrap();
+                if jobs.0 == jobs.1 {
+                    jobs = rig.jobs_moved.wait_timeout(jobs, Duration::from_millis(5)).unwrap().0;
+                }
+                if jobs.0 != jobs.1 {
+                    drop(jobs);
+                    std::thread::sleep(Duration::from_micros(100));
+                    rig.jobs.lock().unwrap().1 += 1;
+                    rig.jobs_moved.notify_all();
+                }
             }
         }));
         // a thread making card memory
@@ -1334,6 +1395,166 @@ mod tests {
         assert!(complete(&dir.path().join("none.asked"), &valid, true, Duration::ZERO).is_err());
         assert!(!valid.exists());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    /// The switches a launcher's text passes on with `--set`, as (name, value): `--set
+    /// VICTORY_X=1` and `--set "VICTORY_X=$y"` where they stand, and for a shell loop that
+    /// passes `--set "VICTORY_$s"` the `NAME=VALUE` words of its list (`for s in A=1 B=2; do`).
+    /// A value may be empty, or a variable of the launcher's.
+    fn passed(text: &str) -> Vec<(String, String)> {
+        let word = |from: &str, more: fn(char) -> bool| -> String { from.chars().take_while(|&c| more(c)).collect() };
+        let name_char: fn(char) -> bool = |c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
+        let value_char: fn(char) -> bool = |c| !c.is_whitespace() && c != '"' && c != ')';
+        let mut found = Vec::new();
+        for (at, _) in text.match_indices("--set ") {
+            let after = text[at + "--set ".len()..].trim_start_matches('"');
+            let Some(rest) = after.strip_prefix("VICTORY_") else { continue };
+            let name = word(rest, name_char);
+            let behind = &rest[name.len()..];
+            if let Some(value) = behind.strip_prefix('=') {
+                found.push((format!("VICTORY_{name}"), word(value, value_char)));
+            } else if name.is_empty() && behind.starts_with('$') {
+                // a loop's variable: the words of the list the loop goes through
+                let variable = word(&behind[1..], |c| c.is_ascii_alphanumeric() || c == '_');
+                let list = format!("for {variable} in");
+                let Some(from) = text[..at].rfind(&list) else { continue };
+                let words = &text[from + list.len()..at];
+                let words = words.split("; do").next().unwrap_or(words);
+                for item in words.split_whitespace().filter(|w| *w != "\\") {
+                    if let Some((name, value)) = item.split_once('=') {
+                        found.push((format!("VICTORY_{name}"), value.to_owned()));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// The settings a table of `victory play`'s source holds, as (name, value): its
+    /// `("VICTORY_X", "value")` pairs.
+    fn settings(source: &str) -> Vec<(String, String)> {
+        let mut found = Vec::new();
+        for (at, _) in source.match_indices("(\"VICTORY_") {
+            let Some((name, rest)) = source[at + 2..].split_once("\", \"") else { continue };
+            let Some((value, _)) = rest.split_once('"') else { continue };
+            if name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') && !value.contains('\n') {
+                found.push((name.to_owned(), value.to_owned()));
+            }
+        }
+        found
+    }
+
+    /// Whether a switch passed with this value is on, as `crate::switch::on` reads it (set, and
+    /// not `0`); a launcher's empty value is how it takes a row away.
+    fn turns_on(value: &str) -> bool {
+        !value.is_empty() && value != "0"
+    }
+
+    /// The forms the launchers write their switches in, on text made here: one alone, one
+    /// behind a condition, one with a value of the launcher's own, an empty one and a `0`, the
+    /// loop over a list that goes over several lines, the batch file's line of several, and
+    /// what is no switch at all.
+    #[test]
+    fn the_switches_of_a_launchers_text_are_found() {
+        let shell = "#   --set NAME=VALUE    one switch more\n\
+                     [[ -z $rt ]] || args+=(--set VICTORY_RT_NATIVE=1)\n\
+                     [[ -z $rt_hw ]] || args+=(--set \"VICTORY_RT_HW=$rt_hw\")\n\
+                     args+=(--set VICTORY_PIPELINE_SAMPLER_TABLE=1)\n\
+                     [[ -z $amd ]] || args+=(--set VICTORY_MFG_UNLOCKER= --set VICTORY_UI_LETTERBOX=0)\n\
+                     if [[ $speed != 3 ]]; then\n    for s in \\\n        PIPELINE_WAIT_BACKLOG=64 TEXTURE_READ_AHEAD=1 \\\n        \
+                     PIPELINE_PIECES_ONLY=graphics SEND_THREAD=1; do\n        args+=(--set \"VICTORY_$s\")\n    done\nfi\n\
+                     for s in \"${sets[@]}\"; do args+=(--set \"$s\"); done\n\
+                     die \"--set takes VICTORY_NAME=value, not: $s\"\n";
+        let pair = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+        assert_eq!(
+            passed(shell),
+            [
+                pair("VICTORY_RT_NATIVE", "1"),
+                pair("VICTORY_RT_HW", "$rt_hw"),
+                pair("VICTORY_PIPELINE_SAMPLER_TABLE", "1"),
+                pair("VICTORY_MFG_UNLOCKER", ""),
+                pair("VICTORY_UI_LETTERBOX", "0"),
+                pair("VICTORY_PIPELINE_WAIT_BACKLOG", "64"),
+                pair("VICTORY_TEXTURE_READ_AHEAD", "1"),
+                pair("VICTORY_PIPELINE_PIECES_ONLY", "graphics"),
+                pair("VICTORY_SEND_THREAD", "1"),
+            ]
+        );
+        let batch = "if \"%C_RT%\"==\"1\" if defined C_RTHW set \"ARGS=!ARGS! --set VICTORY_RT_HW=!C_RTHW!\"\r\n\
+                     set \"ARGS=!ARGS! --set VICTORY_REFRESH_SET=1 --set VICTORY_SEND_THREAD=1\"\r\n";
+        assert_eq!(passed(batch), [pair("VICTORY_RT_HW", "!C_RTHW!"), pair("VICTORY_REFRESH_SET", "1"), pair("VICTORY_SEND_THREAD", "1")]);
+        let table = "const SETTINGS: &[(&str, &str)] = &[\n    (\"VICTORY_RELAY\", \"2\"),\n    // a note\n    (\"VICTORY_LEVELS_ON_DEMAND\", \"0\"),\n];";
+        assert_eq!(settings(table), [pair("VICTORY_RELAY", "2"), pair("VICTORY_LEVELS_ON_DEMAND", "0")]);
+        assert!(turns_on("1") && turns_on("graphics") && turns_on("$rt_hw") && !turns_on("") && !turns_on("0"));
+    }
+
+    /// No switch that a launcher of the tree passes on is named in [`NOT_COVERED`]: one that
+    /// was would make every start through that launcher end "not drained", and a start that is
+    /// not drained is not made again. The launchers are read as they are in the tree: the shell
+    /// script for Proton, the batch file it mirrors, the settings `victory play` adds to both,
+    /// and the rows of the F1 menu, which a player saves and the launchers hand on at the next
+    /// start. Every switch they can pass counts, behind a condition or not: a choice of the
+    /// launcher that could never restart is as wrong as a default that could not.
+    ///
+    /// (It held `VICTORY_PIPELINE_SAMPLER_TABLE` once, which the shell script and the batch file
+    /// pass at every start.)
+    #[test]
+    fn no_switch_a_launcher_passes_is_left_not_covered() {
+        let shell = passed(include_str!("../../../../scripts/play-proton.sh"));
+        let batch = passed(include_str!("../../../../PLAY.cmd"));
+        let play = settings(include_str!("../../../../apps/victory/src/play.rs"));
+        let menu: Vec<(String, String)> = include_str!("menu.rs")
+            .split("var: \"")
+            .skip(1)
+            .filter_map(|rest| rest.split_once('"'))
+            .filter(|(name, _)| name.starts_with("VICTORY_"))
+            .map(|(name, _)| (name.to_owned(), "1".to_owned()))
+            .collect();
+        let has = |passed: &[(String, String)], name: &str| passed.iter().any(|(n, v)| n == name && turns_on(v));
+        // the texts are the launchers', and their switches are found in them: the one alone, the
+        // loop's and the batch file's lines, the table
+        assert!(has(&shell, "VICTORY_PIPELINE_SAMPLER_TABLE") && has(&shell, "VICTORY_SEND_THREAD") && has(&shell, "VICTORY_RT_HW"), "{shell:?}");
+        assert!(has(&batch, "VICTORY_PIPELINE_SAMPLER_TABLE") && has(&batch, "VICTORY_SEND_THREAD"), "{batch:?}");
+        assert!(has(&play, "VICTORY_CARD_AWAKE") && has(&play, "VICTORY_UPLOAD_AHEAD") && has(&play, "VICTORY_RELAY_COPY"), "{play:?}");
+        assert!(has(&menu, "VICTORY_THIN") && has(&menu, "VICTORY_RT_HW") && menu.len() > 20, "{menu:?}");
+        for (launcher, passed) in [("scripts/play-proton.sh", &shell), ("PLAY.cmd", &batch), ("victory play", &play), ("the F1 menu", &menu)] {
+            for (switch, what) in NOT_COVERED {
+                assert!(
+                    !has(passed, switch),
+                    "{launcher} passes {switch}, which is named as not covered ({what}): every start through it would end not drained. \
+                     Cover what the switch turns on by a step or a gate, and take it out of NOT_COVERED"
+                );
+            }
+        }
+    }
+
+    /// The places that pass a gate or keep a queue for a fence, by file, as they are in the
+    /// tree: a passage taken out fails here (nothing with a device runs in this suite to miss
+    /// it). It does not find a new place that makes a pipeline and passes no gate.
+    #[test]
+    fn the_gates_are_passed_where_the_plan_says() {
+        let places: [(&str, &str, [usize; 4]); 16] = [
+            ("pipeline/library.rs", include_str!("../pipeline/library.rs"), [3, 0, 0, 0]),
+            ("pipeline/host.rs", include_str!("../pipeline/host.rs"), [1, 0, 0, 0]),
+            ("pipeline/refused.rs", include_str!("../pipeline/refused.rs"), [1, 0, 0, 0]),
+            ("pipeline/samplers.rs", include_str!("../pipeline/samplers.rs"), [1, 0, 0, 0]),
+            ("host.rs", include_str!("../host.rs"), [2, 0, 1, 0]),
+            ("host/send.rs", include_str!("send.rs"), [1, 0, 0, 0]),
+            ("host/awake.rs", include_str!("awake.rs"), [1, 0, 1, 1]),
+            ("ambient.rs", include_str!("../ambient.rs"), [2, 0, 0, 0]),
+            ("compose.rs", include_str!("../compose.rs"), [1, 0, 0, 0]),
+            ("gpudetile.rs", include_str!("../gpudetile.rs"), [1, 0, 0, 0]),
+            ("indirect.rs", include_str!("../indirect.rs"), [1, 0, 0, 0]),
+            ("mesh_rest.rs", include_str!("../mesh_rest.rs"), [1, 0, 0, 0]),
+            ("mirror.rs", include_str!("../mirror.rs"), [2, 0, 0, 0]),
+            ("streamline/guides.rs", include_str!("../streamline/guides.rs"), [1, 0, 0, 0]),
+            ("texture/ahead.rs", include_str!("../texture/ahead.rs"), [0, 1, 0, 0]),
+            ("descriptor/host.rs", include_str!("../descriptor/host.rs"), [0, 1, 0, 0]),
+        ];
+        for (file, text, wanted) in places {
+            let found = ["quiesce::creating()", "quiesce::beside()", "quiesce::beside_unless_ending()", "quiesce::queue_made("].map(|call| text.matches(call).count());
+            assert_eq!(found, wanted, "{file}: passages of the creations' gate, of the gate beside the doors (standing, not standing), queues kept");
+        }
     }
 
     /// The fence on a real queue needs a device: without one this says so and tries nothing.

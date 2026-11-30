@@ -330,6 +330,10 @@ fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12Ro
         D3D12SerializeVersionedRootSignature(&desc, &mut blob, None)?;
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        // Counted for the orderly end, which waits for creations in flight (`crate::host::quiesce`).
+        // A thread that stands at the gate holds this file's lock and the list: nothing the
+        // closer or a creation in flight needs.
+        let _creating = crate::host::quiesce::creating();
         device.CreateRootSignature(0, bytes)
     }
 }
