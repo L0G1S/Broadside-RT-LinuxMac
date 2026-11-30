@@ -31,7 +31,10 @@
 #   --null-sink         a sound device that goes nowhere, for a PC without one
 #   --no-input-method   Wine's X11 input method set aside in the prefix (see below)
 #   --proton-log        Proton's log, filtered, into the log folder
-#   --fetch             get NVIDIA's DLSS files into the prefix where they are missing (not with --amd)
+#   --fetch             get the files this start needs and lacks, and no others, through scripts/get-*.sh:
+#                       NVIDIA's DLSS files (with DLSS on) and Ray Reconstruction's two (with that on) into
+#                       the prefix, AMD's loader and frame generation files (--amd --fg fsr4) into the
+#                       prefix, and Microsoft's DXC into this launcher's cache folder (see below)
 #   --close-on-fault    at the first stop sign (below) ask the title's window to close, once
 #   --minutes <N>       ask the same after N minutes (1 to 1440), whether or not a sign came
 #   --tool <words>      run `victory.exe <words>` in the same environment, for example --tool config;
@@ -42,6 +45,27 @@
 #                       --fetch or --tool). --game is not needed: the checks are of this PC. With it
 #                       the title's folder, victory.exe and Proton are looked at too, and a missing
 #                       one is a refusal. Ends with 2 where a start would have been refused, else 0
+#
+# --fetch downloads files that are not ours, under their makers' licences, each from its maker's own
+# server: NVIDIA's DLSS (Streamline) files from github.com/NVIDIA-RTX/Streamline (about 260 MB, of which
+# 70 MB are kept, 116 MB with Ray Reconstruction), AMD's two FidelityFX files from
+# github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK (about 30 MB) and Microsoft's DirectX Shader Compiler
+# from nuget.org (about 46 MB). The scripts print their own licence notes while they run and save the
+# makers' licence files beside what they get; read them. What a script says reaches this terminal as it
+# says it. A script that fails stops the start with its status: the scripts keep nothing that does not
+# match, and nothing half fetched is used. A file that is there is not fetched again, and a script whose
+# files are all there is not called at all (--fetch says what it found). Nothing is fetched without --fetch,
+# for --tool or for --check, and --dry-run --fetch says which scripts would be called and calls none.
+#   - DXC goes into <cache>/dxc (the cache folder is ~/.cache/victory-proton, or under XDG_CACHE_HOME), not
+#     beside victory.exe: this launcher only reads the title's folder, and victory.exe may lie beside it. It
+#     is a download that can be made again, as the cache's other files are, and one copy serves every
+#     prefix. The start finds it as it finds a folder given with --dxc: it passes VICTORY_DXC with its
+#     path, and does so on later starts too, with or without --fetch. DXC beside victory.exe is used as it
+#     is and nothing is fetched; so with --dxc <folder>, or a --set VICTORY_DXC=..., which win over all.
+#   - VICTORY_FETCH_MIRROR, a folder or a file:// or https:// address the scripts ask in place of the
+#     makers' servers (for tests and for mirrors): the one VICTORY_ variable of your shell that is not
+#     cleared. It is read here, only with --fetch, handed to the fetch scripts alone and never to the
+#     title's own environment, and said before the scripts are called.
 #
 # Differences from PLAY.cmd: nothing is asked, choices are not remembered, and what F1 saved is
 # left in its file (it goes over the options here, as it does for `victory play`; --set goes over
@@ -56,14 +80,16 @@
 # tests/linux/test_play_proton.py holds the two against each other as it does PLAY.cmd):
 #   - the game's own upscaling: --dlss off, and no Ray Reconstruction, NVIDIA frame generation,
 #     Reflex or ray tracing on the RTX cores. What asks for one is refused: --dlss other than off,
-#     --fg ready, none or 2 to 6, --reflex boost or on, --speed 2 and 5 to 8, --fetch (it gets DLSS's
-#     files). --speed 1, 3 and 4 are as without it, and the title's ray tracing is emulated only.
+#     --fg ready, none or 2 to 6, --reflex boost or on, --speed 2 and 5 to 8. --speed 1, 3 and 4 are as without it, and the title's ray tracing is emulated only.
 #   - --fg off (the default) or --fg fsr4: AMD FSR 4 frame generation, 2x, experimental, the Series X
 #     profile only (not with --series-s). It needs AMD's loader and frame generation files in one
 #     folder with the upscaler's: where victory.exe looks (the prefix's victory/amd-fidelityfx, then a
 #     fidelityfx or amd-sdk/FidelityFX/bin folder or the files themselves beside victory.exe). Where
-#     they are not there the start has none, and says so. Nothing here gets them yet: victory.exe's
-#     get-fsr goes through PowerShell, which is a stub under Proton, and --fetch will get them later.
+#     they are not there the start has none, and says so. --fetch gets the first two (scripts/get-amd-fsr.sh,
+#     into the prefix's victory/amd-fidelityfx, the first folder looked in); the upscaler's file is
+#     in AMD's own SDK, no script here gets it, and where it is not in that folder --fetch says so and the
+#     start goes on without FSR 4 frame generation, as it does without --fetch. victory.exe's own get-fsr
+#     goes through PowerShell, which is a stub under Proton.
 #     A --set VICTORY_FIDELITYFX_DIR=... is not looked into: it is passed and victory.exe says.
 #   - the frame generation unlocker (an NVIDIA mod) is set to nothing, over what F1 saved.
 #   - the rows of F1's saved choices that are NVIDIA's (the DLSS mode, Ray Reconstruction, frame
@@ -119,6 +145,13 @@ reflex=boost speed=1 card=auto budget= dxc= plain= null_sink= no_im= proton_log=
 precompile= every= close_on_fault= minutes= check= amd= given=' ' tool=()
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/victory-proton
 sets=()
+# VICTORY_FETCH_MIRROR is read here, once, before the start clears every VICTORY_ variable of the shell
+# (where the run begins), and it is the one that is not lost with them: it does not switch anything of the
+# layer, it is where get-*.sh ask for their files in place of the makers' servers, and someone who set it
+# set it for those scripts. It is handed to them alone, only when --fetch calls them (never into the title's
+# environment) and it is said before they are called. Not taken from a shell for a start without --fetch:
+# there it is cleared and said so, as every other VICTORY_ variable is.
+fetch_mirror=${VICTORY_FETCH_MIRROR:-}
 
 need() { [[ $# -ge 2 && -n $2 ]] || die "$1 needs a value"; }
 while (($#)); do
@@ -201,7 +234,6 @@ if [[ -n $amd ]]; then
     [[ $given == *" --reflex "* ]] || reflex=off
     [[ $reflex == off ]] || die "--amd has no Reflex: no --reflex $reflex with it (--reflex off is what it does)"
     case $speed in 2|5|6|7|8) die "--amd has no ray tracing on the RTX cores: no --speed $speed with it (1, 3 and 4 are left)" ;; esac
-    [[ -z $fetch ]] || die "--fetch gets NVIDIA's DLSS files, which --amd never asks for, and AMD's files are not fetched from here yet: put them by hand where --help says"
     [[ $fg != fsr4 || -z $series_s ]] || die "AMD FSR 4 frame generation is for the Series X profile: no --fg fsr4 with --series-s"
 fi
 [[ -z $budget ]] || whole --vram-budget "$budget" 2048 999999
@@ -215,6 +247,12 @@ if [[ -n $check ]]; then
     [[ -z $dry && -z $precompile && -z $fetch && ${#tool[@]} -eq 0 ]] || die "--check starts nothing and gets nothing: not with --dry-run, --precompile, --fetch or --tool"
 fi
 for s in "${sets[@]}"; do [[ $s =~ ^VICTORY_[A-Z0-9_]+= ]] || die "--set takes VICTORY_NAME=value, not: $s"; done
+# --fetch gets files for a start; a tool starts nothing of the title's, so it gets nothing
+fetching=
+if [[ -n $fetch && ${#tool[@]} -eq 0 ]]; then fetching=1; fi
+# what --fetch would call for this start: set where each need is looked at below, used by --dry-run and by the
+# start. fetch_notes are what it found there already, said with --fetch only.
+fetch_dlss= fetch_base= fetch_rr= fetch_dxc= fetch_amd= amd_by_hand= fetch_notes=()
 
 # ---- what this PC has ----
 # The preflight. In a start each check that finds a fault says it as a warning, or ends the start
@@ -593,12 +631,25 @@ fidelityfx_folder() {
 # ---- victory's own arguments, in PLAY.cmd's order ----
 args=(--res "$res" --dlss "$dlss" --fps "$fps")
 [[ -z $series_s ]] || args+=(--series-s)
-rr_missing=
+rr_missing= rr_lacking=
 bin=$home_v/nvidia-sdk/Streamline/bin/x64
 if [[ $dlss != off && -n $rr && ! -f $bin/nvngx_dlssd.dll ]]; then
     # Ray Reconstruction's two files are fetched by victory.exe through PowerShell, which is a stub
     # under Proton that reports success and does nothing (docs/linux-macos-plan.md)
     rr_missing=1
+fi
+# one alone loads nothing (play.rs has_rr), so --fetch looks for both; rr_missing, which says what a start
+# without --fetch does, is left as it was
+if [[ $dlss != off && -n $rr && ! ( -f $bin/nvngx_dlssd.dll && -f $bin/sl.dlss_d.dll ) ]]; then rr_lacking=1; fi
+if [[ -n $fetching && $dlss != off ]]; then
+    # NVIDIA's files, and Ray Reconstruction's two with them where it is on: one call, one download (the
+    # script's archive holds both). The base files are judged by the file victory.exe looks for first.
+    [[ -f $bin/sl.interposer.dll ]] || fetch_dlss=1 fetch_base=1
+    if [[ -n $rr_lacking ]]; then fetch_dlss=1 fetch_rr=1 rr_missing=; fi
+    if [[ -z $fetch_dlss ]]; then
+        and_rr=; [[ -z $rr ]] || and_rr=" and Ray Reconstruction's two"
+        fetch_notes+=("NVIDIA's DLSS files$and_rr are in the prefix already: $bin")
+    fi
 fi
 if [[ $dlss != off ]]; then
     if [[ -n $rr && -z $rr_missing ]]; then args+=(--ray-reconstruction); else args+=(--no-ray-reconstruction); fi
@@ -612,12 +663,22 @@ case $fg in
         ffx=
         if [[ ${#sets[@]} -gt 0 && ${sets[*]} == *VICTORY_FIDELITYFX_DIR=* ]]; then
             args+=(--fg-type fsr4 --framegen 2)
+            [[ -z $fetching ]] || fetch_notes+=("--set VICTORY_FIDELITYFX_DIR names AMD's folder: it is not looked into and nothing of AMD's is fetched")
         elif ! ffx=$(fidelityfx_folder); then
-            warn "AMD FSR 4 frame generation was asked for and AMD's loader and frame generation files are not found (in $home_v/amd-fidelityfx, or a fidelityfx folder beside victory.exe): this start has none (nothing here fetches them yet)"
+            if [[ -n $fetching ]]; then
+                # get-amd-fsr.sh puts the two in the first folder looked in, so the upscaler's file has to be
+                # there too; no script gets it (AMD's own SDK has it), so it is judged now and said after the fetch
+                fetch_amd=1 ffx=$home_v/amd-fidelityfx
+                if [[ -f $ffx/amd_fidelityfx_upscaler_dx12.dll ]]; then args+=(--fg-type fsr4 --framegen 2); else amd_by_hand=$ffx; fi
+            else
+                warn "AMD FSR 4 frame generation was asked for and AMD's loader and frame generation files are not found (in $home_v/amd-fidelityfx, or a fidelityfx folder beside victory.exe): this start has none (--fetch gets the loader and the frame generation file, about 30 MB, AMD's licence; the upscaler's file comes from AMD's own SDK)"
+            fi
         elif [[ ! -f $ffx/amd_fidelityfx_upscaler_dx12.dll ]]; then
             warn "AMD FSR 4 frame generation was asked for and amd_fidelityfx_upscaler_dx12.dll is missing from $ffx (it comes from AMD's own SDK): this start has none"
+            [[ -z $fetching ]] || fetch_notes+=("AMD's loader and frame generation files are there already: $ffx")
         else
             args+=(--fg-type fsr4 --framegen 2)
+            [[ -z $fetching ]] || fetch_notes+=("AMD's three files are there already: $ffx")
         fi ;;
     *) args+=(--framegen "$fg") ;;
 esac
@@ -661,11 +722,33 @@ fi
 # ---- what only Linux needs, after PLAY.cmd's ----
 # DXC's HLSL 2018 for the helpers Wine's compiler refuses; a victory.exe without the switch ignores it
 args+=(--set VICTORY_DXC_HLSL_2018=1)
+# Where DXC is looked for, first found wins: --dxc, beside victory.exe (victory.exe looks there itself), then
+# this launcher's own folder (dxc_home), where --fetch puts it. Never the title's folder, which is only
+# read, and victory.exe may lie in it: dxc_home is in the cache, not beside the prefix, since DXC is a
+# download that can be made again like the cache's other files and one copy serves every prefix.
+dxc_home=$cache/dxc
+dxc_lacking=
 if [[ -n $dxc ]]; then
     [[ -f $dxc/dxcompiler.dll && -f $dxc/dxil.dll ]] || die "no dxcompiler.dll and dxil.dll in the folder --dxc names"
     args+=(--set "VICTORY_DXC=$(winpath "$dxc")")
-elif [[ ! -f $(dirname "$victory")/dxcompiler.dll ]]; then
-    warn "DXC is not beside victory.exe and --dxc names none: the helpers Wine's compiler refuses stay off (scripts/get-dxc.ps1 says which version)"
+    [[ -z $fetching ]] || fetch_notes+=("--dxc names DXC's folder: nothing of Microsoft's is fetched")
+elif [[ -f $(dirname "$victory")/dxcompiler.dll ]]; then
+    [[ -z $fetching ]] || fetch_notes+=("DXC is beside victory.exe already, and is used as it is: nothing of Microsoft's is fetched")
+elif [[ -f $dxc_home/dxcompiler.dll && -f $dxc_home/dxil.dll ]]; then
+    # what an earlier --fetch left: found as a folder given with --dxc is, with or without --fetch
+    args+=(--set "VICTORY_DXC=$(winpath "$dxc_home")")
+    [[ -z $fetching ]] || fetch_notes+=("DXC is in $dxc_home already (fetched before)")
+elif [[ -n $fetching && ${#sets[@]} -gt 0 && ${sets[*]} == *VICTORY_DXC=* ]]; then
+    # --set goes over everything here; it is passed, and a folder it names is not looked into
+    fetch_notes+=("--set VICTORY_DXC names DXC's folder: it is not looked into and nothing of Microsoft's is fetched")
+else
+    dxc_lacking=1
+    if [[ -n $fetching ]]; then
+        fetch_dxc=1
+        args+=(--set "VICTORY_DXC=$(winpath "$dxc_home")")
+    else
+        warn "DXC is not beside victory.exe and --dxc names none: the helpers Wine's compiler refuses stay off (scripts/get-dxc.ps1 says which version)"
+    fi
 fi
 # Only where it is asked for. It moves the line from which new textures wait and the room for copies
 # of buffers on the card; it does not keep the card from filling. In three runs on an 8 GB card the
@@ -739,6 +822,71 @@ take_out_rows() {
     mv -f -- "$out" "$f" || die "cannot put $out in the place of $f"
 }
 
+# ---- --fetch ----
+# What --fetch calls for this start, planned above where each need is looked at (fetch_dlss, fetch_rr,
+# fetch_dxc, fetch_amd, fetch_notes), in this order: NVIDIA's, Microsoft's, AMD's. A script is called only
+# for files that are missing, and says its own licence notes; what it prints reaches the terminal as it is.
+# fetch_plan dry says what would be called and calls nothing; fetch_plan do calls the scripts, in the
+# launcher's own process before the title is started, so nothing of the title's is waiting on a download.
+fetch_say() { if [[ $1 == dry ]]; then printf 'fetch note: %s\n' "$2"; else say "--fetch: $2"; fi; }
+# fetch_step <mode> <what it gets> <script> <arguments...>. A script that fails stops the start with its own
+# status: the scripts keep nothing that does not match, so nothing half fetched is there to be used.
+fetch_step() {
+    local mode=$1 what=$2 st=0
+    shift 2
+    if [[ $mode == dry ]]; then printf 'fetch call: %s: %s\n' "$what" "$*"; return 0; fi
+    say "--fetch: getting $what: $*"
+    if [[ -n $fetch_mirror ]]; then env VICTORY_FETCH_MIRROR="$fetch_mirror" "$@" || st=$?; else "$@" || st=$?; fi
+    if ((st != 0)); then
+        echo "play-proton: ${1##*/} ended with status $st, so $what is not there and the start is stopped (it keeps nothing that does not match; what it said is above)" >&2
+        exit "$st"
+    fi
+}
+# a script that said it was done: the files it is for are there, or the start is stopped
+fetched_files() {
+    local what=$1 d=$2 f
+    shift 2
+    for f; do [[ -f $d/$f ]] || die "$what was fetched and $f is not in $d: the start is stopped"; done
+}
+fetch_plan() {
+    local mode=$1 n
+    if [[ -z $fetching ]]; then fetch_say "$mode" "--tool starts nothing of the title's: nothing is fetched"; return 0; fi
+    for n in "${fetch_notes[@]}"; do fetch_say "$mode" "$n"; done
+    if [[ -n $fetch_mirror && -n $fetch_dlss$fetch_dxc$fetch_amd ]]; then
+        if [[ $mode == dry ]]; then printf 'fetch mirror: VICTORY_FETCH_MIRROR=%s (from your shell, handed to the scripts alone)\n' "$fetch_mirror"
+        else say "--fetch: VICTORY_FETCH_MIRROR=$fetch_mirror from your shell goes to the scripts below, which ask it in place of the makers' servers"; fi
+    fi
+    if [[ -n $fetch_dlss ]]; then
+        if [[ -n $fetch_rr && -n $fetch_base ]]; then
+            fetch_step "$mode" "NVIDIA's DLSS files and Ray Reconstruction's two (about 260 MB, NVIDIA's licences)" "$here/get-nvidia-dlss.sh" --ray-reconstruction "$pfx"
+            [[ $mode == dry ]] || fetched_files "NVIDIA's DLSS files with Ray Reconstruction's" "$bin" sl.interposer.dll sl.dlss_d.dll nvngx_dlssd.dll
+        elif [[ -n $fetch_rr ]]; then
+            # the script has one archive: it is downloaded whole again for the two files, and what is there stays
+            fetch_step "$mode" "Ray Reconstruction's two files (the whole archive again, about 260 MB, NVIDIA's licences)" "$here/get-nvidia-dlss.sh" --ray-reconstruction "$pfx"
+            [[ $mode == dry ]] || fetched_files "NVIDIA's DLSS files with Ray Reconstruction's" "$bin" sl.interposer.dll sl.dlss_d.dll nvngx_dlssd.dll
+        else
+            fetch_step "$mode" "NVIDIA's DLSS files (about 260 MB, NVIDIA's licences)" "$here/get-nvidia-dlss.sh" "$pfx"
+            [[ $mode == dry ]] || fetched_files "NVIDIA's DLSS files" "$bin" sl.interposer.dll
+        fi
+    fi
+    if [[ -n $fetch_dxc ]]; then
+        fetch_step "$mode" "Microsoft's DXC, into this launcher's own folder (about 46 MB, Microsoft's licences)" "$here/get-dxc.sh" "$dxc_home"
+        [[ $mode == dry ]] || fetched_files "DXC" "$dxc_home" dxcompiler.dll dxil.dll
+    fi
+    if [[ -n $fetch_amd ]]; then
+        fetch_step "$mode" "AMD's loader and frame generation files (about 30 MB, AMD's licence)" "$here/get-amd-fsr.sh" "$pfx"
+        [[ $mode == dry ]] || fetched_files "AMD's loader and frame generation files" "$ffx" amd_fidelityfx_loader_dx12.dll amd_fidelityfx_framegeneration_dx12.dll
+    fi
+    if [[ -n $amd_by_hand ]]; then
+        # the third file is in AMD's own SDK and no script here gets it
+        if [[ $mode == dry ]]; then
+            printf "fetch note: amd_fidelityfx_upscaler_dx12.dll would still be missing from %s: it comes from AMD's own SDK and no script here gets it; this start would go on without FSR 4 frame generation\n" "$amd_by_hand"
+        else
+            warn "AMD's loader and frame generation files are fetched, and amd_fidelityfx_upscaler_dx12.dll is not in $amd_by_hand: it comes from AMD's own SDK and no script here gets it; put it in that folder by hand. This start has no FSR 4 frame generation"
+        fi
+    fi
+}
+
 if [[ -n $dry ]]; then
     for i in "${!env_names[@]}"; do printf 'env %s=%s\n' "${env_names[$i]}" "${env_values[$i]}"; done
     printf 'run %s\n' "${run[*]}"
@@ -746,6 +894,7 @@ if [[ -n $dry ]]; then
     [[ -z $close_on_fault ]] || printf 'close on the first stop sign: asks once the window of a process that holds %s, new since the start\n' "${victory##*/}"
     [[ -z $minutes ]] || printf 'close after %s minutes: asks once the window of a process that holds %s, new since the start\n' "$minutes" "${victory##*/}"
     [[ -z $amd || ${#tool[@]} -gt 0 ]] || take_out_rows dry
+    [[ -z $fetch ]] || fetch_plan dry
     exit 0
 fi
 
@@ -754,7 +903,11 @@ pc_checks
 for i in "${!env_names[@]}"; do export "${env_names[$i]}=${env_values[$i]}"; done
 # what the shell holds of the layer's own switches is not this start's
 cleared=()
-while IFS= read -r n; do unset "$n"; cleared+=("$n"); done < <(compgen -v VICTORY_ || true)
+# (VICTORY_FETCH_MIRROR is cleared too, and said so unless --fetch takes it: see where fetch_mirror is read)
+while IFS= read -r n; do
+    unset "$n"
+    [[ $n == VICTORY_FETCH_MIRROR && -n $fetching ]] || cleared+=("$n")
+done < <(compgen -v VICTORY_ || true)
 ((!${#cleared[@]})) || warn "left out of this start, set in your shell: ${cleared[*]} (--set passes one on)"
 mkdir -p "$prefix" "$cache/nvidia" "$cache/vkd3d"
 
@@ -763,10 +916,14 @@ if [[ ! -d $pfx/drive_c ]]; then
     "${run[@]}" cmd.exe /c ver >/dev/null 2>&1 || true
     [[ -d $pfx/drive_c ]] || die "Proton made no prefix in $prefix"
 fi
-if [[ $dlss != off && ${#tool[@]} -eq 0 && ! -f $bin/sl.interposer.dll ]]; then
-    [[ -n $fetch ]] || die "NVIDIA's DLSS files are not in the prefix: --fetch gets them (about 260 MB, NVIDIA's licences), or --dlss off"
-    "$here/get-nvidia-dlss.sh" "$pfx"
+if [[ -z $fetch && $dlss != off && ${#tool[@]} -eq 0 && ! -f $bin/sl.interposer.dll ]]; then
+    # what --fetch would get is all of this start's lacks, so it is said whole
+    more=
+    [[ -z $rr_lacking ]] || more+=", with Ray Reconstruction's two files"
+    [[ -z $dxc_lacking ]] || more+=", and Microsoft's DXC, which is not found either (about 46 MB, Microsoft's licences)"
+    die "NVIDIA's DLSS files are not in the prefix: --fetch gets them (about 260 MB, NVIDIA's licences)$more, or --dlss off"
 fi
+[[ -z $fetch ]] || fetch_plan do
 if [[ -n $rr_missing && ${#tool[@]} -eq 0 ]]; then
     warn "Ray Reconstruction's two files are not in the prefix: Super Resolution runs in its place"
 fi
