@@ -227,10 +227,18 @@ jobs:
             DISPLAY= WAYLAND_DISPLAY= timeout 900 wine "$exe" > "$log" 2>&1 < /dev/null
             code=$?
             tr -d '\r' < "$log" > "$log.lf"
-            line=$(grep -a '^test result' "$log.lf" | tail -1)
+            # the program's own result line counts every test of it ("0 filtered out"). A
+            # test that starts the program again for one test of its own prints a result
+            # line too, and the first whole run on a runner took such a line for the
+            # program's (victory-hle: "1 passed, 468 filtered out"). Where a program has
+            # no line of its own it did not come to its end: the end of its output is shown.
+            line=$(grep -a '^test result' "$log.lf" | grep -a '; 0 filtered out' | tail -1)
             if [ -z "$line" ]; then
               nores=$((nores + 1))
-              line="no result line, wine exit $code"
+              line="no result line of its own, wine exit $code"
+              echo "::group::$name ($label): the end of its output"
+              tail -n 40 "$log.lf"
+              echo "::endgroup::"
             else
               passed=$((passed + $(sed -E 's/.* ([0-9]+) passed.*/\1/' <<< "$line")))
               failed=$((failed + $(sed -E 's/.* ([0-9]+) failed.*/\1/' <<< "$line")))
@@ -245,6 +253,10 @@ jobs:
           echo "::endgroup::"
           {
             echo "### test programs under wine, no display"
+            echo
+            # the lists depend on both: Wine's version, and the processor (some tests are
+            # about instructions the console's processor has and not every PC's)
+            echo "$(wine --version 2>/dev/null | head -n 1), $(grep -m 1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ //')"
             echo
             echo "$n programs, $nores without a result line; $passed passed, $failed failed, $ignored ignored; $(wc -l < "$out/failed.txt") distinct failed names"
             echo
