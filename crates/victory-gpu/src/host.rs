@@ -953,6 +953,9 @@ fn memory_now(video: Option<[u64; 4]>) {
         budget >> 20,
         shared >> 20
     );
+    // One line more with `VICTORY_MEMORY_LINES=1`, off by default: the card's
+    // memory the layer holds that no line above names (`crate::memory_lines`).
+    crate::memory_lines::log();
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -7279,7 +7282,7 @@ mod torn;
 mod traffic;
 pub(crate) mod two_queues;
 pub(crate) mod upcheck;
-mod uav_pool;
+pub(crate) mod uav_pool;
 mod upq;
 #[cfg(feature = "diagnostics")]
 mod stamps;
@@ -11435,6 +11438,10 @@ impl HostList {
             let gone = given.split_off(room.min(given.len()));
             spares.append(&mut given);
             drop(spares);
+            if !gone.is_empty() {
+                // `VICTORY_MEMORY_LINES`: dropped here without passing `give_uavs`.
+                crate::memory_lines::LIST_SCRATCH.gone_many(gone.iter().map(|_| uav_pool::BATCH_ARGS_BYTES));
+            }
             gone.into_iter().for_each(retire_resource);
         }
         // Nor runs its prelude: the next submission to need one takes it.

@@ -310,6 +310,11 @@ struct Pool<B> {
     /// Blocks being made ahead by a thread outside the lock ([`take_from`]),
     /// counted as empty ones so that no two threads make the same one.
     making_ahead: usize,
+    /// Counts the blocks alive, if asked for (`VICTORY_MEMORY_LINES`,
+    /// [`crate::memory_lines`]): added to in [`Pool::add`], the one place a
+    /// block is made, and taken from in [`Pool::reclaim`], the one place one is
+    /// let go. Under the pool's lock, on the thread that holds it.
+    counted: Option<&'static crate::memory_lines::Alive>,
 }
 
 impl<B: Clone> Pool<B> {
@@ -318,7 +323,13 @@ impl<B: Clone> Pool<B> {
     }
 
     const fn with_budget(most: usize, budget: &'static AtomicUsize) -> Pool<B> {
-        Pool { blocks: Vec::new(), free_bytes: 0, resting: VecDeque::new(), spare: 0, most, budget, retry_growth_at: 0, making_ahead: 0 }
+        Pool { blocks: Vec::new(), free_bytes: 0, resting: VecDeque::new(), spare: 0, most, budget, retry_growth_at: 0, making_ahead: 0, counted: None }
+    }
+
+    /// The same, its blocks counted in `alive`.
+    const fn counting(mut self, alive: &'static crate::memory_lines::Alive) -> Pool<B> {
+        self.counted = Some(alive);
+        self
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -456,6 +467,9 @@ impl<B: Clone> Pool<B> {
         };
         self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms(), held: 0 });
         self.free_bytes += BLOCK;
+        if let Some(alive) = self.counted {
+            alive.made(BLOCK);
+        }
         i
     }
 
@@ -493,6 +507,9 @@ impl<B: Clone> Pool<B> {
                     if spare > most {
                         *block = None;
                         self.free_bytes -= BLOCK;
+                        if let Some(alive) = self.counted {
+                            alive.gone(BLOCK);
+                        }
                         LET_GO[0].fetch_add(1, Ordering::Relaxed);
                         LET_GO[1].fetch_add(BLOCK, Ordering::Relaxed);
                     }
@@ -575,10 +592,10 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
-static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT).counting(&crate::memory_lines::TEXTURE_BLOCKS));
 /// Blocks of their own for the textures placed at multiples of 4 KiB
 /// ([`small_placement`], [`small_apart`]).
-static SMALL: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+static SMALL: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT).counting(&crate::memory_lines::TEXTURE_BLOCKS));
 
 /// Whether the textures placed at multiples of 4 KiB are cut from blocks of
 /// their own, never beside a texture of 64 KiB multiples
@@ -719,6 +736,16 @@ pub(crate) fn texture_room() -> u64 {
 pub(crate) fn texture_widest_free() -> u64 {
     let widest = |p: &Pool<_>| p.blocks.iter().flatten().flat_map(|b| b.free.0.values()).copied().max().unwrap_or(0);
     widest(&lock(&TEXTURES)).max(widest(&lock(&SMALL)))
+}
+
+/// For `VICTORY_MEMORY_LINES` ([`crate::memory_lines`]): the texture blocks
+/// alive (both pools, counted when asked for, else 0), their bytes, and the
+/// bytes of pieces textures hold in them (`HELD`, kept in every build). No
+/// lock: what is not held is free or resting, which the pools' locks would
+/// tell apart ([`texture_room`]).
+pub(crate) fn texture_blocks() -> [u64; 3] {
+    let [blocks, bytes] = crate::memory_lines::TEXTURE_BLOCKS.now();
+    [blocks, bytes, HELD.load(Ordering::Relaxed)]
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
@@ -1701,6 +1728,30 @@ mod tests {
         assert_eq!(pool.free_bytes, pool.census().free);
         pool.reclaim(REST, 2, false);
         assert_eq!(pool.free_bytes, BLOCK);
+    }
+
+    /// The blocks a pool makes and lets go are counted in the counter it was
+    /// given, when that counter is on, and in none when it is off.
+    #[test]
+    fn blocks_made_and_let_go_are_counted_when_asked_for() {
+        static ON: crate::memory_lines::Alive = crate::memory_lines::Alive::new(|| true);
+        static OFF: crate::memory_lines::Alive = crate::memory_lines::Alive::new(|| false);
+        for (alive, on) in [(&ON, true), (&OFF, false)] {
+            let mut pool: Pool<u32> = Pool::new(2).counting(alive);
+            // Two pieces that fill one block, and one that needs another.
+            let (first, ..) = pool.take(BLOCK / 2, 1, 0, || Some(1)).unwrap();
+            let (second, ..) = pool.take(BLOCK / 2, 1, 0, || Some(1)).unwrap();
+            let (third, ..) = pool.take(BLOCK / 4, 1, 0, || Some(2)).unwrap();
+            assert_eq!(pool.blocks(), 2);
+            assert_eq!(alive.now(), if on { [2, 2 * BLOCK] } else { [0, 0] });
+            // Empty blocks past the spare ones go; here none are kept.
+            pool.give(first, 0);
+            pool.give(second, 0);
+            pool.give(third, 0);
+            pool.reclaim(REST, 0, true);
+            assert_eq!(pool.blocks(), 0);
+            assert_eq!(alive.now(), [0, 0]);
+        }
     }
 
     #[test]
