@@ -237,6 +237,13 @@ jobs:
               nores=$((nores + 1))
               line="no result line of its own, wine exit $code"
               echo "::group::$name ($label): the end of its output"
+              # where Wine's debugger wrote about a crash, the head of that first: it names the
+              # fault and the place, and the end of the output is then only its list of threads
+              # (the first run that showed an end showed that list and not the fault)
+              if grep -a -q 'Unhandled exception' "$log.lf"; then
+                grep -a -m 1 -A 30 'Unhandled exception' "$log.lf"
+                echo "(...)"
+              fi
               tail -n 40 "$log.lf"
               echo "::endgroup::"
             else
