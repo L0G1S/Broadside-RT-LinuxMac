@@ -31,3 +31,231 @@ jobs:
       # Includes xtask's repository_passes_policy, the asset-policy check.
       - name: Tests
         run: cargo test --workspace --locked
+
+  # The same checks from Linux: the Windows build is cross-compiled with cargo-xwin
+  # and its test programs run under Wine. The two hard checks (the launcher's Python
+  # tests and the asset policy) need neither; everything that needs the cross build
+  # is for information only until it is green, step by step below. The Windows job
+  # above stays the gate. Every number the information steps measure goes to the
+  # step summary, so it can be read without opening the log.
+  linux:
+    name: linux (cargo-xwin, wine)
+    runs-on: ubuntu-latest
+    # a cold first run downloads the Windows SDK and builds the workspace three times.
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      # the version that built the workspace on the development laptop, and the one
+      # the cache key of the Windows SDK follows.
+      CARGO_XWIN_VERSION: "0.24.2"
+      # the workflow's colour setting would put escape codes inside the words the
+      # steps below grep for.
+      CARGO_TERM_COLOR: never
+      WINEARCH: win64
+      WINEDEBUG: "-all"
+      # no mono or gecko prompt: nothing here needs them.
+      WINEDLLOVERRIDES: "mscoree,mshtml="
+    steps:
+      - uses: actions/checkout@v5
+      # The version, target and components pinned in rust-toolchain.toml. llvm-tools
+      # brings rustup's own llvm-ar and rust-lld, which cargo-xwin looks for.
+      - run: rustup toolchain install
+      - run: rustup component add llvm-tools
+      - uses: Swatinem/rust-cache@v2
+
+      # Hard checks. Neither builds the workspace: the policy builds only xtask, for
+      # the runner itself.
+      - name: Launcher tests (Python)
+        run: python3 -m unittest discover -s tests/linux
+      - name: Asset policy
+        run: cargo xtask policy
+
+      # What the cross build needs. Not tried on a runner yet; the packages are
+      # Ubuntu 24.04's. clang is the compiler cargo-xwin uses (it links it as
+      # clang-cl itself); lld is what the Linux build notes ask for. wine and wine64
+      # are the 64-bit Wine of Ubuntu's own archive (9.0 there, 11.22 on the
+      # laptop the numbers below come from): the test programs are 64-bit, so the
+      # 32-bit architecture is not added.
+      - name: Install clang, lld and wine
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld wine wine64
+      # llvm-ar and llvm-lib come from rustup's llvm-tools component (installed
+      # above), not from an apt package: llvm-lib is llvm-ar under another name, which
+      # it reads from the name it was started as. They are put on the PATH here
+      # under those names, as on the laptop, so that the build does not depend on
+      # cargo-xwin finding them itself (it also looks there, and makes lld-link
+      # from rust-lld and the other names on its own).
+      - name: LLVM tools under their names
+        run: |
+          bin="$RUNNER_TEMP/llvm-bin"
+          mkdir -p "$bin"
+          rust_bin="$(rustc --print target-libdir)/../bin"
+          ls -l "$rust_bin/llvm-ar" "$rust_bin/rust-lld"
+          ln -sf "$rust_bin/llvm-ar" "$bin/llvm-ar"
+          ln -sf "$rust_bin/llvm-ar" "$bin/llvm-lib"
+          echo "$bin" >> "$GITHUB_PATH"
+      - name: Install cargo-xwin
+        run: cargo install --locked cargo-xwin --version "$CARGO_XWIN_VERSION"
+      # Microsoft's C runtime and Windows SDK, about 1.1 GB on disk, fetched by
+      # cargo-xwin into this folder. Using cargo-xwin is the acceptance of their
+      # licence (its README says so, and it asks no question), so nothing is
+      # answered here. The cache is saved only when the whole job passes, so a run
+      # that fails a hard check downloads again next time.
+      - name: Cache Windows SDK
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/cargo-xwin/xwin
+          key: xwin-${{ runner.os }}-${{ env.CARGO_XWIN_VERSION }}-v1
+      # Fetched here, not by the first build, so that a failed download is a failed
+      # setup and not a red information step.
+      - name: Fetch Windows SDK
+        run: cargo xwin cache xwin
+      # A prefix of its own, made without a display, and a program that must run in
+      # it before anything depends on it.
+      - name: Wine prefix
+        run: |
+          echo "WINEPREFIX=$RUNNER_TEMP/wine-prefix" >> "$GITHUB_ENV"
+          export WINEPREFIX="$RUNNER_TEMP/wine-prefix"
+          wine --version
+          DISPLAY= WAYLAND_DISPLAY= timeout 300 wineboot --init
+          DISPLAY= WAYLAND_DISPLAY= timeout 300 wine cmd /c "echo wine runs"
+
+      # For information. Not a gate yet because the tree is not clean: on the
+      # laptop `-D warnings` stopped at 104 findings of upstream's own on main, which
+      # fails the Windows job too. It becomes one when the count is 0 on main: then
+      # this step takes `-- -D warnings` as the Windows job does, and loses
+      # continue-on-error. Without `-D warnings` clippy reports every finding of the
+      # workspace instead of stopping at the first crate that has one, so the
+      # numbers can be compared from run to run.
+      - name: Clippy, both feature sets (information)
+        continue-on-error: true
+        run: |
+          set +e
+          out="$RUNNER_TEMP/linux-ci"
+          mkdir -p "$out"
+          bad=0
+          for set in default all-features; do
+            flags=""
+            [ "$set" = all-features ] && flags="--all-features"
+            start=$SECONDS
+            cargo xwin clippy --workspace --all-targets $flags --locked \
+              --target x86_64-pc-windows-msvc --message-format short \
+              > "$out/clippy-$set.raw" 2>&1
+            status=$?
+            # one line for each finding, line numbers taken out, so that two runs can
+            # be compared with diff.
+            grep -E ': (warning|error)' "$out/clippy-$set.raw" \
+              | grep -v 'generated [0-9]* warning\|could not compile\|warning: build failed' \
+              | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort > "$out/clippy-$set.txt"
+            count=$(wc -l < "$out/clippy-$set.txt")
+            echo "::group::clippy, $set: $count findings, cargo status $status, $((SECONDS - start)) s"
+            cat "$out/clippy-$set.txt"
+            echo "::endgroup::"
+            [ "$status" -ne 0 ] && [ "$count" -eq 0 ] && tail -n 30 "$out/clippy-$set.raw"
+            {
+              echo "### clippy, $set"
+              echo
+              echo "$count findings, cargo status $status, $((SECONDS - start)) s"
+              echo
+              echo "<details><summary>findings</summary>"
+              echo
+              echo '```'
+              cat "$out/clippy-$set.txt"
+              echo '```'
+              echo "</details>"
+              echo
+            } >> "$GITHUB_STEP_SUMMARY"
+            [ "$status" -eq 0 ] && [ "$count" -eq 0 ] || bad=1
+          done
+          exit $bad
+
+      # For information, in two steps, in the form of the development laptop's
+      # check: build every test program with --no-run, then start each one itself.
+      # A bare `cargo xwin test` would start them through Wine with whatever display
+      # the shell has, and with a display the tests may use a real card. A runner
+      # has none, but this is the form people copy to their own PC, so it is the
+      # form written down here. Not a gate yet because of the tests that fail only
+      # under Wine: 86 on main on the laptop (Wine 11.22, no display), 30 once the
+      # open pull requests that fix tests are merged; the runner's Wine is older, so
+      # its list will differ. It becomes one when the failed list is empty, or each
+      # name left in it is skipped with its reason in the test itself. Doc tests are
+      # not built or run (`cargo test` runs them on Windows).
+      - name: Build every test program (information)
+        continue-on-error: true
+        run: |
+          set +e
+          out="$RUNNER_TEMP/linux-ci"
+          mkdir -p "$out"
+          start=$SECONDS
+          cargo xwin test --no-run --workspace --locked \
+            --target x86_64-pc-windows-msvc > "$out/build.txt" 2>&1
+          status=$?
+          # `label|path` for each program cargo built.
+          sed -n 's/^ *Executable \(.*\) (\(.*\.exe\))$/\1|\2/p' "$out/build.txt" > "$out/programs.txt"
+          count=$(wc -l < "$out/programs.txt")
+          echo "built $count test programs, cargo status $status, $((SECONDS - start)) s"
+          [ "$status" -ne 0 ] && tail -n 40 "$out/build.txt"
+          {
+            echo "### test programs"
+            echo
+            echo "$count built, cargo status $status, $((SECONDS - start)) s; disk after the build: $(df -h . | awk 'NR==2 {print $3 " used, " $4 " free"}')"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ "$status" -eq 0 ] && [ "$count" -gt 0 ]
+      - name: Run every test program under wine, no display (information)
+        continue-on-error: true
+        run: |
+          set +e
+          out="$RUNNER_TEMP/linux-ci"
+          n=0; nores=0; passed=0; failed=0; ignored=0
+          : > "$out/failed.txt"
+          # from the workspace's root, as the laptop's check does; a program that
+          # runs longer than 15 minutes is stopped by timeout and has no result line.
+          while IFS='|' read -r label exe; do
+            n=$((n + 1))
+            exe=$(realpath "$exe")
+            name=$(basename "$exe" .exe); name=${name%-*}
+            log="$out/run-$n.txt"
+            DISPLAY= WAYLAND_DISPLAY= timeout 900 wine "$exe" > "$log" 2>&1 < /dev/null
+            code=$?
+            tr -d '\r' < "$log" > "$log.lf"
+            line=$(grep -a '^test result' "$log.lf" | tail -1)
+            if [ -z "$line" ]; then
+              nores=$((nores + 1))
+              line="no result line, wine exit $code"
+            else
+              passed=$((passed + $(sed -E 's/.* ([0-9]+) passed.*/\1/' <<< "$line")))
+              failed=$((failed + $(sed -E 's/.* ([0-9]+) failed.*/\1/' <<< "$line")))
+              ignored=$((ignored + $(sed -E 's/.* ([0-9]+) ignored.*/\1/' <<< "$line")))
+            fi
+            printf '%-24s %-26s %s\n' "$name" "$label" "$line" | tee -a "$out/results.txt"
+            grep -a '^test .* FAILED$' "$log.lf" | sed "s/^test /$name::/; s/ \.\.\. FAILED\$//" >> "$out/failed.txt"
+          done < "$out/programs.txt"
+          sort -u "$out/failed.txt" -o "$out/failed.txt"
+          echo "::group::failed tests"
+          cat "$out/failed.txt"
+          echo "::endgroup::"
+          {
+            echo "### test programs under wine, no display"
+            echo
+            echo "$n programs, $nores without a result line; $passed passed, $failed failed, $ignored ignored; $(wc -l < "$out/failed.txt") distinct failed names"
+            echo
+            echo "<details><summary>each program's result line</summary>"
+            echo
+            echo '```'
+            cat "$out/results.txt"
+            echo '```'
+            echo "</details>"
+            echo
+            echo "<details><summary>failed tests</summary>"
+            echo
+            echo '```'
+            cat "$out/failed.txt"
+            echo '```'
+            echo "</details>"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ "$n" -gt 0 ] && [ "$nores" -eq 0 ] && [ "$failed" -eq 0 ]
