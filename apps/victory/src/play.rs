@@ -528,6 +528,22 @@ fn left_behind(entry: &str) -> Option<&'static str> {
 /// generation, frame rate and HDR options and each `--set` entry that can be
 /// handed on ([`left_behind`]), after `--restarted`.
 ///
+/// Built from the list [`carried_words`] gives, so that the text and the list
+/// `VICTORY_MENU_ARGV` holds (a launcher that is not PowerShell reads that one)
+/// cannot differ.
+fn carried(o: &Play, res: &str, had: &[String]) -> String {
+    let mut line = String::new();
+    for (word, entry) in carried_words(o, res, had) {
+        line.push(' ');
+        line.push_str(&if entry { quoted(&word) } else { word });
+    }
+    line
+}
+
+/// The words [`carried`] is made of, in order, each with whether it is a `--set` or
+/// `--menu-had` entry (quoted in the PowerShell line; the rest are fixed words,
+/// numbers and the picture's name, which are not).
+///
 /// `--res`, `--dlss` and `--fg-type` are words of the fixed lists above and
 /// `--fps`, `--framegen` and `--hdr-white` numbers, so only the `--set`
 /// entries are quoted.
@@ -541,45 +557,79 @@ fn left_behind(entry: &str) -> Option<&'static str> {
 ///
 /// `had`: the menu's lines `--set` goes over at this start ([`lost_to_set`]),
 /// handed on as `--menu-had` by the same rules as the `--set` entries.
-fn carried(o: &Play, res: &str, had: &[String]) -> String {
-    let mut line = format!(" --restarted --res {res} --dlss {} --fg-type {} --fps {}", o.dlss, o.fg_type, o.fps);
+fn carried_words(o: &Play, res: &str, had: &[String]) -> Vec<(String, bool)> {
+    let mut words: Vec<(String, bool)> = Vec::new();
+    let plain = |text: &str| (text.to_owned(), false);
+    words.push(plain("--restarted"));
+    words.push(plain("--res"));
+    words.push(plain(res));
+    words.push(plain("--dlss"));
+    words.push(plain(&o.dlss));
+    words.push(plain("--fg-type"));
+    words.push(plain(&o.fg_type));
+    words.push(plain("--fps"));
+    words.push(plain(&o.fps.to_string()));
     if o.series_s {
-        line.push_str(" --series-s");
+        words.push(plain("--series-s"));
     }
     if let Some(times) = o.framegen {
-        line.push_str(&format!(" --framegen {times}"));
+        words.push(plain("--framegen"));
+        words.push(plain(&times.to_string()));
     }
     // Both handed on as given: `--framegen-ready` is the default and changes nothing,
     // and `--no-framegen-ready` wins over it in `settings`.
     if o.framegen_ready {
-        line.push_str(" --framegen-ready");
+        words.push(plain("--framegen-ready"));
     }
     if o.no_framegen_ready {
-        line.push_str(" --no-framegen-ready");
+        words.push(plain("--no-framegen-ready"));
     }
     // Ray Reconstruction (on unless asked off) and HDR as options, under the menu's file as
     // at the first start: their F1 rows saved since still go over them (RAY RECONSTRUCTION
     // saved on, "1", over --no-ray-reconstruction; saved off, "0", over the default).
     if o.no_ray_reconstruction {
-        line.push_str(" --no-ray-reconstruction");
+        words.push(plain("--no-ray-reconstruction"));
     }
     if o.hdr {
-        line.push_str(" --hdr");
+        words.push(plain("--hdr"));
     }
     if let Some(white) = o.hdr_white {
-        line.push_str(&format!(" --hdr-white {white}"));
+        words.push(plain("--hdr-white"));
+        words.push(plain(&white.to_string()));
     }
     for entry in o.more.iter().filter(|entry| left_behind(entry).is_none()) {
-        line.push_str(" --set ");
-        line.push_str(&quoted(entry));
+        words.push(plain("--set"));
+        words.push((entry.clone(), true));
     }
     // A line left behind here only means the file's line wins at the restart, as it did
     // before lines were handed on at all: nothing to say for it.
     for entry in had.iter().filter(|entry| left_behind(entry).is_none()) {
-        line.push_str(" --menu-had ");
-        line.push_str(&quoted(entry));
+        words.push(plain("--menu-had"));
+        words.push((entry.clone(), true));
     }
-    line
+    words
+}
+
+/// The restart's variables for the menu: `VICTORY_MENU_ARGS`, the line PowerShell reads (`play`,
+/// the title's executable, [`carried`]), and with `VICTORY_RESTART_FILE` among the settings
+/// `s` (the launcher's `--set`, which asks for a restart by file in place of PowerShell),
+/// `VICTORY_MENU_ARGV`: the same words as a list, the title's own `play` first, joined by
+/// tabs. No word holds a tab: [`left_behind`] refuses control characters in what
+/// the player gave, the rest are fixed words, numbers and the title's path; one that did would
+/// leave `VICTORY_MENU_ARGV` out (the menu then says the restart cannot be asked for). Without
+/// that switch `s` gets no new name. Called before the log's first line, which lists the
+/// settings.
+fn menu_restart(s: &mut BTreeMap<String, String>, exe: &str, o: &Play, res: &str, had: &[String]) {
+    s.insert("VICTORY_MENU_ARGS".to_owned(), format!("play {}{}", quoted(exe), carried(o, res, had)));
+    if s.get("VICTORY_RESTART_FILE").is_none_or(|file| file.is_empty()) {
+        return;
+    }
+    let argv: Vec<String> =
+        ["play", exe].into_iter().map(str::to_owned).chain(carried_words(o, res, had).into_iter().map(|(word, _)| word)).collect();
+    if argv.iter().any(|word| word.chars().any(char::is_control)) {
+        return;
+    }
+    s.insert("VICTORY_MENU_ARGV".to_owned(), argv.join("\t"));
 }
 
 /// The menu's lines that `--set` goes over at this start, as `NAME=value`
@@ -1851,7 +1901,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // lines `--set` went over, as the restart's `--menu-had`.
     let res = s.get("VICTORY_MENU_RES").cloned().unwrap_or_else(|| o.res.clone());
     let had = lost_to_set(o, &menu);
-    s.insert("VICTORY_MENU_ARGS".to_owned(), format!("play {}{}", quoted(&exe.to_string_lossy()), carried(o, &res, &had)));
+    menu_restart(&mut s, &exe.to_string_lossy(), o, &res, &had);
     let log = log_file(&home.join("logs"))?;
     let console = if series_s { "series-s" } else { "series-x" };
     let line: Vec<String> = s.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -2774,6 +2824,130 @@ VICTORY_MENU_S_RES=360
         let (s, _) = settings(&read, &parse_menu("VICTORY_HDR=\r\nVICTORY_HDR_WHITE=250\r\n"), Some(Path::new("x")));
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!((get("VICTORY_HDR"), get("VICTORY_HDR_WHITE")), (None, Some("250")));
+    }
+
+    /// The cases the tests above read back, as the options that make them.
+    fn cases() -> Vec<Play> {
+        let mut all = vec![options()];
+        let mut o = options();
+        (o.res, o.dlss, o.framegen, o.fps, o.fg_type) = ("wide".to_owned(), "balanced".to_owned(), Some(6), 144, "fsr".to_owned());
+        o.preload = true;
+        o.more = [
+            "VICTORY_HDR=1",
+            "VICTORY_LEAVE_OUT=a,b",
+            "VICTORY_X=it's",
+            "VICTORY_WARMUP_RESTART=20",
+            "VICTORY_WARMUP_RESTART=0",
+            "VICTORY_FOLDER=C:\\a b\\",
+            "VICTORY_QUOTE=a\"b",
+            "VICTORY_LINES=a\nb",
+            "-VICTORY_DASH=1",
+            "no value",
+            "",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        all.push(o.clone());
+        (o.series_s, o.framegen_ready, o.no_framegen_ready, o.framegen, o.restarted) = (true, true, true, None, true);
+        o.more.clear();
+        o.menu_had = ["VICTORY_HDR=", "VICTORY_X=it's", "VICTORY_FOLDER=C:\\a b\\"].map(str::to_owned).to_vec();
+        all.push(o);
+        let mut o = options();
+        (o.res, o.series_s, o.no_ray_reconstruction, o.hdr, o.hdr_white) = ("ultrawide".to_owned(), true, true, true, Some(400));
+        all.push(o);
+        // what a shell would take apart, as `--set` entries and as menu lines
+        let mut o = options();
+        o.more = ["VICTORY_A=a b", "VICTORY_B=$(x)", "VICTORY_C=it's", "VICTORY_D=`x`;&|<>%", "VICTORY_E=--x"]
+            .map(str::to_owned)
+            .to_vec();
+        o.menu_had = ["VICTORY_F=$HOME", "VICTORY_G='"].map(str::to_owned).to_vec();
+        all.push(o);
+        all
+    }
+
+    /// The words of the PowerShell line are the list, in every case the tests above have, and
+    /// the words that are quoted in it are the `--set` and `--menu-had` entries.
+    #[test]
+    fn the_text_of_a_restart_is_the_list() {
+        for o in cases() {
+            let list = carried_words(&o, &o.res, &o.menu_had);
+            let text = words(&carried(&o, &o.res, &o.menu_had));
+            assert_eq!(text, list.iter().map(|(word, _)| word.clone()).collect::<Vec<_>>());
+            for (at, (word, entry)) in list.iter().enumerate() {
+                let follows_option = at > 0 && matches!(list[at - 1].0.as_str(), "--set" | "--menu-had");
+                assert_eq!(*entry, follows_option, "{word:?}");
+            }
+        }
+        // one case spelled out, so that the list is what was meant and not only what the text is
+        let mut o = options();
+        o.more = vec!["VICTORY_A=a b".to_owned(), "VICTORY_X=it's".to_owned()];
+        o.menu_had = vec!["VICTORY_HDR=".to_owned()];
+        assert_eq!(
+            carried_words(&o, "wide", &o.menu_had).into_iter().map(|(word, _)| word).collect::<Vec<_>>(),
+            [
+                "--restarted", "--res", "wide", "--dlss", "quality", "--fg-type", "auto", "--fps", "1000", "--set",
+                "VICTORY_A=a b", "--set", "VICTORY_X=it's", "--menu-had", "VICTORY_HDR=",
+            ]
+        );
+    }
+
+    /// With `VICTORY_RESTART_FILE` not among the settings, `VICTORY_MENU_ARGV` is not either, and
+    /// `VICTORY_MENU_ARGS` is the text it was before the list: the PowerShell line the menu
+    /// starts, byte for byte.
+    #[test]
+    fn without_the_switch_the_settings_hold_no_new_name() {
+        let exe = "C:\\games\\title.exe";
+        let mut o = options();
+        o.more = vec!["VICTORY_A=a b".to_owned(), "VICTORY_X=it's".to_owned()];
+        o.menu_had = vec!["VICTORY_HDR=".to_owned()];
+        let line = "play 'C:\\games\\title.exe' --restarted --res wide --dlss quality --fg-type auto --fps 1000 \
+                    --set 'VICTORY_A=a b' --set 'VICTORY_X=it''s' --menu-had 'VICTORY_HDR='";
+        // (the second string is today's text, written out by hand: no function of ours made it)
+        for set in [None, Some("")] {
+            let mut s = BTreeMap::new();
+            s.insert("VICTORY_FPS".to_owned(), "1000".to_owned());
+            if let Some(value) = set {
+                s.insert("VICTORY_RESTART_FILE".to_owned(), value.to_owned());
+            }
+            let before: Vec<String> = s.keys().cloned().collect();
+            menu_restart(&mut s, exe, &o, "wide", &o.menu_had);
+            let mut names: Vec<String> = s.keys().cloned().collect();
+            names.retain(|n| !before.contains(n));
+            assert_eq!(names, ["VICTORY_MENU_ARGS"], "{set:?}");
+            assert_eq!(s["VICTORY_MENU_ARGS"], line);
+        }
+    }
+
+    /// With it, the list is there beside the text, `play` and the title's path first, joined by
+    /// tabs, and each word as it is, not as PowerShell quotes it; the text is the same as without.
+    #[test]
+    fn with_the_switch_the_list_is_joined_by_tabs() {
+        let exe = "C:\\games\\my title.exe";
+        for o in cases() {
+            let mut plain = BTreeMap::new();
+            menu_restart(&mut plain, exe, &o, &o.res, &o.menu_had);
+            let mut s = BTreeMap::new();
+            s.insert("VICTORY_RESTART_FILE".to_owned(), "Z:\\run\\restart".to_owned());
+            menu_restart(&mut s, exe, &o, &o.res, &o.menu_had);
+            assert_eq!(s["VICTORY_MENU_ARGS"], plain["VICTORY_MENU_ARGS"]);
+            let argv: Vec<&str> = s["VICTORY_MENU_ARGV"].split('\t').collect();
+            // the line without its `play` and quotes is the list, the list's own words
+            assert_eq!(argv.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>(), words(&s["VICTORY_MENU_ARGS"]));
+            assert_eq!((argv[0], argv[1]), ("play", exe));
+            assert_eq!(s.len(), 3, "the switch, the text and the list: no other name");
+        }
+        // a hostile entry is one word of the list as it was given
+        let mut o = options();
+        o.more = vec!["VICTORY_A=$(touch x) 'q' \u{2019}".to_owned()];
+        let mut s = BTreeMap::new();
+        s.insert("VICTORY_RESTART_FILE".to_owned(), "x".to_owned());
+        menu_restart(&mut s, exe, &o, "wide", &[]);
+        assert_eq!(s["VICTORY_MENU_ARGV"].split('\t').next_back(), Some("VICTORY_A=$(touch x) 'q' \u{2019}"));
+        // a title path with a tab cannot be joined: no list, and the text as before
+        let mut s = BTreeMap::new();
+        s.insert("VICTORY_RESTART_FILE".to_owned(), "x".to_owned());
+        menu_restart(&mut s, "C:\\a\tb.exe", &options(), "wide", &[]);
+        assert!(!s.contains_key("VICTORY_MENU_ARGV") && s.contains_key("VICTORY_MENU_ARGS"));
     }
 
     /// A precompile given PLAY.cmd's options translates under the settings

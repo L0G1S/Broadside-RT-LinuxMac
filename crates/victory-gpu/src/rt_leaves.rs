@@ -659,10 +659,7 @@ mod card {
     use std::ffi::c_void;
     use std::sync::{Arc, Mutex, OnceLock};
 
-    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-    use windows::Win32::Graphics::Direct3D::ID3DBlob;
     use windows::Win32::Graphics::Direct3D12::*;
-    use windows::core::s;
 
     use super::super::card::{committed, job_space, uav_barrier};
     use super::super::{Alloc, Suballocator};
@@ -836,25 +833,16 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
     /// the root signature and the pipeline.
     pub(crate) fn compiled(device: &ID3D12Device) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
         let source = source();
-        let mut code: Option<ID3DBlob> = None;
-        let mut errors: Option<ID3DBlob> = None;
-        // SAFETY: the source and names live through the call; out pointers ours.
-        let made = unsafe {
-            D3DCompile(source.as_ptr().cast(), source.len(), s!("leaves"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, Some(&mut errors))
-        };
-        if let Err(e) = made {
-            let said = errors.map_or_else(String::new, |errors| {
-                // SAFETY: the blob's own bytes.
-                let text = unsafe { std::slice::from_raw_parts(errors.GetBufferPointer().cast::<u8>(), errors.GetBufferSize()) };
-                String::from_utf8_lossy(text).into_owned()
-            });
-            return Err(format!("the pass over the title's leaves does not compile ({e}): {said}"));
-        }
-        let code = code.ok_or("the pass over the title's leaves compiled to nothing")?;
-        // SAFETY: the blob's own bytes, alive for the calls; the root
+        // The system's compiler first, DXC where it refuses (`crate::hlsl`; Wine's
+        // builtin one has no `Load4` or interlocked methods on a raw buffer). On
+        // Windows the system's compiler takes it, with the same entry, target and
+        // flags as before. Its messages are in the log.
+        let code = crate::hlsl::compile_compute("leaves", &source)
+            .map_err(|e| format!("the pass over the title's leaves does not compile ({e})"))?;
+        // SAFETY: the code's own bytes, alive for the calls; the root
         // signature is inside the shader.
         unsafe {
-            let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+            let bytes = &code[..];
             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes).map_err(|e| format!("the leaves' root signature is not made ({e})"))?;
             let pso: ID3D12PipelineState = device
                 .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -1750,22 +1738,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_pass_compiles() {
-        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-        use windows::Win32::Graphics::Direct3D::ID3DBlob;
-        use windows::core::s;
         let source = source();
-        let mut code: Option<ID3DBlob> = None;
-        let mut errors: Option<ID3DBlob> = None;
-        // SAFETY: the source and names live through the call; out pointers ours.
-        let made = unsafe {
-            D3DCompile(source.as_ptr().cast(), source.len(), s!("leaves"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, Some(&mut errors))
-        };
-        let said = errors.map_or_else(String::new, |e| {
-            // SAFETY: the blob's own bytes.
-            String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) }).into_owned()
-        });
-        assert!(made.is_ok(), "{said}");
-        // SAFETY: a blob the compiler gave.
-        assert!(code.is_some_and(|c| unsafe { c.GetBufferSize() } > 0));
+        // The system's compiler, DXC where it refuses: what the pass itself does.
+        let code = crate::hlsl::compile_compute("leaves", &source).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!code.is_empty());
+        assert!(crate::hlsl::parts(&code).any(|p| &p == b"RTS0"), "no root signature in the code");
     }
 }

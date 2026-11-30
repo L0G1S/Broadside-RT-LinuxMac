@@ -165,7 +165,7 @@ fn system_compile_for(
 
 /// The four-character codes of the parts of the shader container `code`
 /// (DXBC and DXIL code alike are in one); none if it is not one.
-fn parts(code: &[u8]) -> impl Iterator<Item = [u8; 4]> + '_ {
+pub(crate) fn parts(code: &[u8]) -> impl Iterator<Item = [u8; 4]> + '_ {
     let word = |at: usize| -> Option<usize> { Some(u32::from_le_bytes(code.get(at..at + 4)?.try_into().ok()?) as usize) };
     let count = if code.starts_with(b"DXBC") { word(28).unwrap_or(0) } else { 0 };
     (0..count.min(64)).filter_map(move |i| {

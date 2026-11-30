@@ -333,6 +333,8 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
     // SAFETY: the code's own bytes; the root signature is inside the shader.
     unsafe {
         let bytes = code.as_slice();
+        // Counted for the orderly end, which waits for creations in flight (`crate::host::quiesce`).
+        let _creating = crate::host::quiesce::creating();
         let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
         let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),

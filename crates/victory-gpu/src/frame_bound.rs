@@ -16,8 +16,9 @@
 //! - The clock is the time stamp counter when the processor says it is invariant, else the system clock; its ratio to
 //!   microseconds is measured against the system clock over the first second and kept.
 //! - The thread's own running time is read from the system once a second for the presenting and the busiest recording
-//!   thread (`QueryThreadCycleTime`), and what is neither running nor in a counted wait is what is left of the wall
-//!   time.
+//!   thread (`QueryThreadCycleTime`; where the system refuses that call, as Wine does, `GetThreadTimes`, which is coarse
+//!   and says so in the line: see [`running_source`]), and what is neither running nor in a counted wait is what is left
+//!   of the wall time.
 //! - The title's own kernel waits are wrapped at import ([`import`], bound where `victory_hle` resolves the title's
 //!   imports) and classified by what they wait on.
 //!
@@ -845,9 +846,143 @@ unsafe extern "system" {
     fn QueryThreadCycleTime(thread: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
 }
 
+/// Where a thread's running time comes from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Running {
+    /// `QueryThreadCycleTime`: processor cycles, as fine as the counter.
+    Cycles,
+    /// `GetThreadTimes`, kernel plus user, in units of 100 ns ([`TIMES_PER_US`] to a microsecond). Only where the first
+    /// is refused. Probed on 2026-11-30 with Wine 11.22 (staging) and Proton Experimental `experimental-11.0-20261123b`:
+    /// `QueryThreadCycleTime` returns FALSE with error 120 (not implemented) for the calling thread's pseudo handle
+    /// and for another thread's handle opened for query, limited or not. `GetThreadTimes` works there but counts in
+    /// whole system ticks of 10 ms (a spinning thread read every millisecond for a second moved 99 times, each by
+    /// exactly 100,000 units, 9.6 to 11.8 ms apart, all of it user time); a thread asleep for a second read 0, and one
+    /// that slept 1 ms at a time read 0 in one run and 10 ms in the other, so a tick is charged to the thread that is
+    /// running when it falls, not measured.
+    Times,
+}
+
+/// Units of [`Running::Times`] to a microsecond.
+pub(crate) const TIMES_PER_US: f64 = 10.0;
+
+/// The error `QueryThreadCycleTime` gave when it was refused; 0 while it works.
+static CYCLES_ERROR: AtomicU32 = AtomicU32::new(0);
+
+/// Where the running times of this run come from, decided once, by the first call: `QueryThreadCycleTime` on the
+/// calling thread's own pseudo handle. A refusal there is the system not having the call (Wine), not a handle we may
+/// not query, so it is not asked again for every thread of every line; where it works, nothing else is ever called and
+/// the readings and the line are what they were. No switch of its own: the meter is off unless `VICTORY_FRAME_BOUND` (or
+/// `VICTORY_TIMELINE`, which reads the same through here) is asked for. Any thread may call it: one call, no wait.
+pub(crate) fn running_source() -> Running {
+    static SOURCE: std::sync::OnceLock<Running> = std::sync::OnceLock::new();
+    *SOURCE.get_or_init(|| {
+        use windows_sys::Win32::Foundation::GetLastError;
+        use windows_sys::Win32::System::Threading::GetCurrentThread;
+        let mut cycles = 0u64;
+        // SAFETY: the calling thread's pseudo handle and a local to write.
+        if unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) } != 0 {
+            return Running::Cycles;
+        }
+        // SAFETY: a plain query of this thread's last error, straight after the call.
+        CYCLES_ERROR.store(unsafe { GetLastError() }, Relaxed);
+        Running::Times
+    })
+}
+
+/// A thread's running time so far, by what [`running_source`] says: cycles, or units of 100 ns. `thread` is a handle
+/// with at least `THREAD_QUERY_LIMITED_INFORMATION` (or the pseudo handle); None when the system refuses.
+pub(crate) fn running_so_far(thread: *mut std::ffi::c_void) -> Option<u64> {
+    match running_source() {
+        Running::Cycles => {
+            let mut cycles = 0u64;
+            // SAFETY: a thread handle of ours and a local to write.
+            let ok = unsafe { QueryThreadCycleTime(thread, &mut cycles) };
+            (ok != 0).then_some(cycles)
+        }
+        Running::Times => {
+            use windows_sys::Win32::Foundation::FILETIME;
+            use windows_sys::Win32::System::Threading::GetThreadTimes;
+            let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+            // SAFETY: a thread handle of ours and four valid out pointers.
+            let ok = unsafe { GetThreadTimes(thread, &mut created, &mut exited, &mut kernel, &mut user) };
+            let units = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+            (ok != 0).then(|| units(kernel).saturating_add(units(user)))
+        }
+    }
+}
+
+/// The step of [`Running::Times`] in microseconds, measured once on a thread of its own that spins on its own
+/// thread times until it has seen six changes, or two seconds have passed, and keeps the smallest change it saw (the
+/// changes are whole steps, and a preempted spin only makes one longer; a spin that is starved sees few ticks, which a
+/// whole test program on a busy machine showed with 150 ms); None until two changes were seen, and always where the
+/// running time is in cycles.
+pub(crate) fn times_step_us() -> Option<f64> {
+    /// Units; 0 until measured.
+    static STEP: AtomicU64 = AtomicU64::new(0);
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    if running_source() != Running::Times {
+        return None;
+    }
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("victory-frame-bound-step".into()).spawn(|| {
+            use windows_sys::Win32::System::Threading::GetCurrentThread;
+            // SAFETY: the calling thread's pseudo handle, which is not a resource to close.
+            let me = unsafe { GetCurrentThread() };
+            let began = Instant::now();
+            let (mut last, mut changes, mut least) = (running_so_far(me), 0u32, u64::MAX);
+            while began.elapsed().as_millis() < 2000 && changes < 6 {
+                std::hint::spin_loop();
+                let now = running_so_far(me);
+                if let (Some(a), Some(b)) = (last, now)
+                    && b > a
+                {
+                    least = least.min(b - a);
+                    changes += 1;
+                    if changes >= 2 {
+                        STEP.store(least, Relaxed);
+                    }
+                }
+                last = now;
+            }
+        });
+    });
+    let v = STEP.load(Relaxed);
+    (v > 0).then(|| v as f64 / TIMES_PER_US)
+}
+
+/// What the line adds to a thread's text when its running time is [`Running::Times`]; nothing otherwise. `per` is the
+/// frames the line's figures are divided by. The step is a figure of the second, so a frame's share of it is the
+/// least a frame of that thread's own code and not-running time is good to, and the tick is charged to whoever runs
+/// when it falls: at best one step a second.
+fn coarse_text(per: f64) -> String {
+    if running_source() != Running::Times {
+        return String::new();
+    }
+    let error = CYCLES_ERROR.load(Relaxed);
+    match times_step_us() {
+        Some(step) => format!(
+            "; the running time here is the system's thread times (QueryThreadCycleTime fails, error {error}), which move in \
+             steps of {:.1} ms, so its own code and not running are good to about {:.1} ms a frame at best, not finer",
+            step / 1e3,
+            step / 1e3 / per.max(1.0)
+        ),
+        None => format!(
+            "; the running time here is the system's thread times (QueryThreadCycleTime fails, error {error}), which move in \
+             coarse steps not measured yet: do not read its own code and not running finer than a step a second"
+        ),
+    }
+}
+
 /// The processor cycles `QueryThreadCycleTime` counts a microsecond, measured once on a thread of its own that spins
 /// for 4 ms five times and keeps the largest ratio (a preempted spin only lowers it); None until the first is done.
+/// Where the running time is [`Running::Times`] it is the units of that a microsecond, which need no measuring.
 fn cycles_per_us() -> Option<f64> {
+    if running_source() == Running::Times {
+        // The step is measured beside it, so that it is in by the line after the first that reads a running time.
+        let _ = times_step_us();
+        return Some(TIMES_PER_US);
+    }
     /// An f64's bits; 0 until measured.
     static BITS: AtomicU64 = AtomicU64::new(0);
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -896,8 +1031,17 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// The cycles a thread ran since its last reading, which is `seen` (cycles, line): only when that reading was made at
 /// the line before `seq` (it then covers the second the line is for), and the counter moved on.
 fn cycles_since(seen: Option<(u64, u64)>, seq: u64, cycles: u64) -> Option<u64> {
+    counted_since(seen, seq, cycles, false)
+}
+
+/// [`cycles_since`] for either source. `coarse` (the thread times, [`Running::Times`]): a counter that did not move is
+/// a thread that did not run for a tick, which is a reading of zero, and a counter may be 0 at a reading that was
+/// taken (a thread that has not been charged a tick yet), so only a line number of 0 means it was never read.
+fn counted_since(seen: Option<(u64, u64)>, seq: u64, now: u64, coarse: bool) -> Option<u64> {
     let (before, at) = seen?;
-    (before > 0 && at.checked_add(1) == Some(seq) && cycles > before).then(|| cycles - before)
+    let taken = if coarse { at > 0 } else { before > 0 };
+    let moved = if coarse { now >= before } else { now > before };
+    (taken && at.checked_add(1) == Some(seq) && moved).then(|| now - before)
 }
 
 /// A thread's running time of this line in microseconds, read once a line for each thread, through a handle kept
@@ -916,21 +1060,23 @@ fn running_of(state: &mut State, id: u32, cycles_us: Option<f64>) -> Option<f64>
             state.threads.len() - 1
         }
     };
-    let mut cycles = 0u64;
-    // SAFETY: a thread handle of ours and a local to write.
-    let ok = unsafe { QueryThreadCycleTime(state.threads[at].1 as *mut std::ffi::c_void, &mut cycles) };
-    if ok == 0 {
-        return None;
-    }
+    // `running_so_far` reads it: cycles where the system has them, else the coarse thread times.
+    let cycles = running_so_far(state.threads[at].1 as *mut std::ffi::c_void)?;
     let entry = &mut state.threads[at];
-    let ran = cycles_since(Some((entry.2, entry.3)), state.seq, cycles);
+    let seen = Some((entry.2, entry.3));
+    let ran = match running_source() {
+        Running::Cycles => cycles_since(seen, state.seq, cycles),
+        Running::Times => counted_since(seen, state.seq, cycles, true),
+    };
     entry.2 = cycles;
     entry.3 = state.seq;
     ran.zip(cycles_us).map(|(ran, r)| ran as f64 / r)
 }
 
 /// The frame-rate line's part of the meter, once a second (`crate::host::Meter::frame`): the title's frame by its
-/// threads, and the frame's path through ours. `frames` is the frames since the last line.
+/// threads, and the frame's path through ours. `frames` is the frames since the last line. Runs on the thread that
+/// presents, so nothing in it waits or measures at length: the cycle ratio and the thread times' step are each measured
+/// on a thread of their own and read here when they are in.
 pub(crate) fn line(frames: f64) {
     if !on() {
         return;
@@ -999,18 +1145,28 @@ pub(crate) fn line(frames: f64) {
     let cycles_us = cycles_per_us();
     if c.tsc && !state.told && let Some(r) = cycles_us {
         state.told = true;
-        tracing::info!(
-            "the frame bound meter's clocks: {:.1} ticks of the processor's counter a microsecond, {r:.1} cycles of a \
-             thread's running time a microsecond",
-            state.per_us
-        );
+        if running_source() == Running::Cycles {
+            tracing::info!(
+                "the frame bound meter's clocks: {:.1} ticks of the processor's counter a microsecond, {r:.1} cycles of a \
+                 thread's running time a microsecond",
+                state.per_us
+            );
+        } else {
+            tracing::info!(
+                "the frame bound meter's clocks: {:.1} ticks of the processor's counter a microsecond; a thread's running \
+                 time is not in cycles here (QueryThreadCycleTime fails, error {}) but in the system's thread times, {r:.0} \
+                 units a microsecond, which count in whole ticks",
+                state.per_us,
+                CYCLES_ERROR.load(Relaxed)
+            );
+        }
     }
     // Each thread's running time, read once for this line (a second reading in the same line would cover a few
     // microseconds, one after a line it was not read at would cover two seconds).
     let running: Vec<Option<f64>> = snaps.iter().map(|s| running_of(state, s.id, cycles_us)).collect();
     let (presenting, recording) = (presenting(&snaps), recording(&snaps));
     let say = |role: &str, at: usize, per: f64| {
-        tracing::info!("{}", thread_text(role, &snaps[at], per, wall_us, running[at], seen));
+        tracing::info!("{}{}", thread_text(role, &snaps[at], per, wall_us, running[at], seen), coarse_text(per));
     };
     if let Some(at) = presenting {
         say("the presenting thread", at, snaps[at].presents as f64);
@@ -1188,6 +1344,130 @@ mod tests {
         assert_eq!(cycles_since(Some((100, 3)), 5, 300), None);
         // A counter that did not move.
         assert_eq!(cycles_since(Some((300, 4)), 5, 300), None);
+    }
+
+    #[test]
+    fn the_thread_times_count_a_thread_that_did_not_run_as_zero() {
+        // Coarse: a counter that stood still is a thread that did not run for a tick, and one at 0 may have been read.
+        assert_eq!(counted_since(Some((300, 4)), 5, 300, true), Some(0));
+        assert_eq!(counted_since(Some((0, 4)), 5, 100_000, true), Some(100_000));
+        // Never read, read at this line already, or two lines ago: nothing, as for cycles.
+        assert_eq!(counted_since(None, 5, 300, true), None);
+        assert_eq!(counted_since(Some((0, 0)), 1, 300, true), None);
+        assert_eq!(counted_since(Some((100, 5)), 5, 300, true), None);
+        assert_eq!(counted_since(Some((100, 3)), 5, 300, true), None);
+        // A counter that went back is not a reading.
+        assert_eq!(counted_since(Some((300, 4)), 5, 200, true), None);
+    }
+
+    /// One thread's running time over a stretch, as the line reads it: `running_of` twice, one line apart. `f` runs on
+    /// the thread between the two readings (it is told when the first is taken) and the thread stays alive until the
+    /// second is. Gives the reading in microseconds and how long `f` took by the wall clock.
+    fn read_while(f: impl FnOnce() + Send + 'static) -> (Option<f64>, f64) {
+        use std::sync::mpsc::channel;
+        let (id_tx, id_rx) = channel();
+        let (go_tx, go_rx) = channel::<()>();
+        let (done_tx, done_rx) = channel::<f64>();
+        let (end_tx, end_rx) = channel::<()>();
+        let thread = std::thread::spawn(move || {
+            // SAFETY: a plain query.
+            id_tx.send(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }).unwrap();
+            go_rx.recv().unwrap();
+            let began = Instant::now();
+            f();
+            done_tx.send(began.elapsed().as_secs_f64() * 1e6).unwrap();
+            end_rx.recv().unwrap();
+        });
+        let id = id_rx.recv().unwrap();
+        // Where the cycle ratio is measured on a thread of its own it takes a few ms to be in.
+        let began = Instant::now();
+        let per_us = loop {
+            if let Some(v) = cycles_per_us() {
+                break Some(v);
+            }
+            if began.elapsed().as_secs() >= 5 {
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let mut state = State { last: Instant::now(), per_us: 1000.0, tick_ns: 0.0, seq: 1, threads: Vec::new(), told: false };
+        assert_eq!(running_of(&mut state, id, per_us), None, "the first reading of a thread is not a second's");
+        state.seq += 1;
+        go_tx.send(()).unwrap();
+        let wall_us = done_rx.recv().unwrap();
+        let ran = running_of(&mut state, id, per_us);
+        end_tx.send(()).unwrap();
+        thread.join().unwrap();
+        (ran, wall_us)
+    }
+
+    /// The module's own reading of a thread's running time, which is cycles on Windows and, where the system refuses
+    /// those (Wine and Proton: error 120), the system's thread times in steps of 10 ms (probed, see [`Running::Times`]).
+    /// Run 10 times each under Wine 11.22 and Proton Experimental 11.0; on Windows it takes the cycles path and was
+    /// not run (the bounds hold a fortiori there: they are a step wide, a cycle count is finer). The bounds are from the
+    /// side that cannot be wrong on a busy machine: a thread that spins can be descheduled, so it may run less than it
+    /// spun, never more than it spun plus one step (a tick charged to it; in cycles, plus the error of the measured
+    /// ratio), and a sleeper runs about nothing, however
+    /// loaded the machine is. The lower bound of the spinner (a fifth of its time, over up to four tries) is the only
+    /// one a busy machine can break, and then it breaks it four times in a row.
+    #[test]
+    fn a_thread_that_spins_runs_and_one_that_sleeps_does_not() {
+        let step_us = {
+            let began = Instant::now();
+            loop {
+                if running_source() == Running::Cycles {
+                    break 0.0;
+                }
+                if let Some(step) = times_step_us() {
+                    assert!((1.0..=20_000.0).contains(&step), "a step of {step} us");
+                    break step;
+                }
+                assert!(began.elapsed().as_secs() < 8, "the step was not measured in 8 s");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let step_us = if step_us > 0.0 { step_us } else { 10_000.0 };
+
+        let mut tries = Vec::new();
+        for _ in 0..4 {
+            let (ran, wall) = read_while(|| {
+                let began = Instant::now();
+                while began.elapsed().as_millis() < 500 {
+                    std::hint::spin_loop();
+                }
+            });
+            let ran = ran.expect("a reading of a thread that spun");
+            // In cycles the ratio to microseconds is itself measured (the largest of five short spins, which a busy
+            // machine can only leave too low), so a reading can come out that much too long: half as much again is
+            // let through there. The thread times need no ratio, and get one step and no more.
+            let over = if running_source() == Running::Cycles { 0.5 * wall } else { step_us };
+            assert!(ran <= wall + over, "ran {ran} us in {wall} us of wall time, more than {over} us over it");
+            tries.push((ran, wall));
+            if ran >= 0.2 * wall {
+                break;
+            }
+        }
+        assert!(
+            tries.last().is_some_and(|&(ran, wall)| ran >= 0.2 * wall),
+            "a thread that spun for 500 ms ran less than a fifth of it in every try: {tries:?}"
+        );
+
+        let (ran, wall) = read_while(|| std::thread::sleep(std::time::Duration::from_millis(500)));
+        let ran = ran.expect("a reading of a thread that slept");
+        assert!(wall >= 450_000.0, "it slept {wall} us");
+        assert!(ran <= step_us, "a thread that slept {wall} us ran {ran} us, more than a step");
+    }
+
+    #[test]
+    fn the_line_says_when_its_running_time_is_the_coarse_one() {
+        let note = coarse_text(30.0);
+        match running_source() {
+            Running::Cycles => assert_eq!(note, ""),
+            Running::Times => {
+                assert!(note.contains("QueryThreadCycleTime fails"), "{note}");
+                assert!(note.contains("thread times"), "{note}");
+            }
+        }
     }
 
     #[test]

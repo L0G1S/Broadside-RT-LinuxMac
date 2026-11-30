@@ -16,11 +16,6 @@ pub(super) struct Threads {
     ticks: u64,
 }
 
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn QueryThreadCycleTime(thread: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
-}
-
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn NtQueryInformationThread(
@@ -44,6 +39,9 @@ impl Threads {
         /// `ThreadQuerySetWin32StartAddress`.
         const START: i32 = 9;
         let mut threads = Threads::default();
+        // Where the running time is the coarse thread times, their step is measured on a thread of its own from here,
+        // and is in by the time the summary is written.
+        let _ = crate::frame_bound::times_step_us();
         // SAFETY: a snapshot of our own, walked with a sized entry; handles
         // opened here are closed; the name is the system's, freed as asked.
         unsafe {
@@ -61,8 +59,9 @@ impl Threads {
                 if entry.th32OwnerProcessID == own {
                     let thread = OpenThread(THREAD_QUERY_INFORMATION, 0, entry.th32ThreadID);
                     if !thread.is_null() {
-                        let (mut cycles, mut start, mut name) = (0, 0usize, std::ptr::null_mut());
-                        QueryThreadCycleTime(thread, &mut cycles);
+                        let (mut start, mut name) = (0usize, std::ptr::null_mut());
+                        // Cycles, or where the system has none (Wine) the coarse thread times: see `running_source`.
+                        let cycles = crate::frame_bound::running_so_far(thread).unwrap_or(0);
                         NtQueryInformationThread(thread, START, (&raw mut start).cast(), 8, std::ptr::null_mut());
                         let mut text = String::new();
                         if GetThreadDescription(thread, &mut name) >= 0 && !name.is_null() {
@@ -593,7 +592,13 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
     );
 
     // Threads.
-    let rate = (after.cycles.saturating_sub(before.cycles)) as f64 / ms(after.ticks.saturating_sub(before.ticks)).max(1e-9);
+    let rate = match crate::frame_bound::running_source() {
+        crate::frame_bound::Running::Cycles => {
+            (after.cycles.saturating_sub(before.cycles)) as f64 / ms(after.ticks.saturating_sub(before.ticks)).max(1e-9)
+        }
+        // Units of 100 ns, which need no measuring.
+        crate::frame_bound::Running::Times => crate::frame_bound::TIMES_PER_US * 1e3,
+    };
     let mut threads: Vec<(u32, f64, u64)> = after
         .all
         .iter()
@@ -606,6 +611,16 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
         .collect();
     threads.sort_by(|a, b| b.1.total_cmp(&a.1));
     let _ = writeln!(text, "\nthreads, per frame: running, waiting in what is wrapped, outermost spans of ours");
+    if let Some(step) = crate::frame_bound::times_step_us() {
+        // Only where the system has no cycle counter for threads (Wine): the running figures are in whole ticks.
+        let _ = writeln!(
+            text,
+            "  (running is the system's thread times here, in steps of {:.1} ms: over these {frames} frames a figure is good to \
+             {:.1} ms a frame at best)",
+            step / 1e3,
+            step / 1e3 / frames
+        );
+    }
     for (id, ran, waited) in threads.into_iter().filter(|t| t.1 / frames >= 0.2).take(60) {
         let mut sums: BTreeMap<&str, u64> = BTreeMap::new();
         let mut reach = 0;

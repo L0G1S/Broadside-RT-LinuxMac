@@ -953,6 +953,9 @@ fn memory_now(video: Option<[u64; 4]>) {
         budget >> 20,
         shared >> 20
     );
+    // One line more with `VICTORY_MEMORY_LINES=1`, off by default: the card's
+    // memory the layer holds that no line above names (`crate::memory_lines`).
+    crate::memory_lines::log();
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -1425,6 +1428,23 @@ static ON_FAILURE: OnceLock<fn(&str) -> !> = OnceLock::new();
 /// Sets what a host GPU failure does (the runtime's crash report).
 pub fn on_failure(report: fn(&str) -> !) {
     let _ = ON_FAILURE.set(report);
+}
+
+/// What the runtime does when the F1 menu asks for an orderly end of the run (a restart
+/// by the launcher, `VICTORY_RESTART_FILE`): starts it and returns at once. It is called on the
+/// thread that presents, after `Present`, and must not wait for anything: the end itself runs
+/// on threads of the runtime's own. Set at start, once, as [`on_failure`] is.
+static ON_END_ASKED: OnceLock<fn(&'static str)> = OnceLock::new();
+
+/// Sets what the F1 menu's ask for an orderly end does; the argument it is called with says
+/// why, for the log.
+pub fn on_end_asked(ask: fn(&'static str)) {
+    let _ = ON_END_ASKED.set(ask);
+}
+
+/// What [`on_end_asked`] set, if it was set.
+pub(crate) fn end_asked() -> Option<fn(&'static str)> {
+    ON_END_ASKED.get().copied()
 }
 
 /// Ends the run on a host GPU failure: what failed, the removal reason and
@@ -2795,6 +2815,8 @@ impl PlanePass {
         // SAFETY: the root signature is inside the pixel shader; the
         // description points at live data and never releases its pointer.
         unsafe {
+            // Counted for the orderly end, which waits for creations in flight (`quiesce`).
+            let _creating = quiesce::creating();
             let root: ID3D12RootSignature = device.CreateRootSignature(0, &ps[..])?;
             let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
@@ -7244,6 +7266,7 @@ mod panel;
 pub(crate) mod place;
 mod pacing;
 mod present_watch;
+pub mod quiesce;
 pub(crate) mod stage_times;
 mod recycle;
 
@@ -7279,7 +7302,7 @@ mod torn;
 mod traffic;
 pub(crate) mod two_queues;
 pub(crate) mod upcheck;
-mod uav_pool;
+pub(crate) mod uav_pool;
 mod upq;
 #[cfg(feature = "diagnostics")]
 mod stamps;
@@ -7844,6 +7867,7 @@ impl Host {
         // shader.
         unsafe {
             let bytes = code.as_slice();
+            let creating = quiesce::creating();
             let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
             let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
@@ -7863,6 +7887,7 @@ impl Host {
                 },
                 ..Default::default()
             })?;
+            drop(creating);
             #[cfg(feature = "diagnostics")]
             name(&pso, || crate::replay::play::COMPARE.into());
             #[cfg(feature = "diagnostics")]
@@ -11435,6 +11460,10 @@ impl HostList {
             let gone = given.split_off(room.min(given.len()));
             spares.append(&mut given);
             drop(spares);
+            if !gone.is_empty() {
+                // `VICTORY_MEMORY_LINES`: dropped here without passing `give_uavs`.
+                crate::memory_lines::LIST_SCRATCH.gone_many(gone.iter().map(|_| uav_pool::BATCH_ARGS_BYTES));
+            }
             gone.into_iter().for_each(retire_resource);
         }
         // Nor runs its prelude: the next submission to need one takes it.
@@ -18616,7 +18645,9 @@ pub fn log_defrag_counters() {
     let (dispatches, groups, indirect) = crate::draw::defrag_counts();
     let sites = victory_shader::emit::defrag_meet_sites();
     let (lds_reads, lds_writes) = victory_shader::emit::defrag_lds_sites();
-    let Some(host) = host() else {
+    // (An orderly end does not make a device to say that it has none: with
+    // `VICTORY_ORDERLY_END=1` only one that exists is asked; without it, as before.)
+    let Some(host) = (if quiesce::on() { host_made() } else { host() }) else {
         tracing::info!(
             dispatches,
             groups,
@@ -18650,6 +18681,12 @@ pub fn log_defrag_counters() {
 
 impl Host {
     fn read_defrag_counters(&self) -> Option<(u64, u64, u64)> {
+        // This list goes to the drawing queue under none of the submission's locks: counted for
+        // the orderly end, and not begun once that is closing the card (`quiesce`, its hole H2).
+        let Some(_beside) = quiesce::beside_unless_ending() else {
+            tracing::info!("the relocation counters are not read: the orderly end is closing the card");
+            return None;
+        };
         let slot = DEFRAG_COUNTER.lock().unwrap_or_else(|e| e.into_inner());
         let counter = slot.as_ref()?;
         if !counter.armed {

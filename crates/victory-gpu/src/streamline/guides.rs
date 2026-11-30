@@ -841,6 +841,8 @@ pub(super) fn pipeline(source: &str) -> windows::core::Result<Pass> {
     let code = crate::host::compile(source, s!("main"), s!("cs_5_1"))?;
     // SAFETY: the root signature is inside the shader; plain creations.
     unsafe {
+        // Counted for the orderly end, which waits for creations in flight (`crate::host::quiesce`).
+        let _creating = crate::host::quiesce::creating();
         let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code)?;
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),

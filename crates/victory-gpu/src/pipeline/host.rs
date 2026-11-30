@@ -1788,6 +1788,8 @@ fn root_signature_in(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        // Counted for the orderly end, which waits for creations in flight (`crate::host::quiesce`).
+        let _creating = crate::host::quiesce::creating();
         let made: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
         (made, Arc::<[u8]>::from(bytes))
     };

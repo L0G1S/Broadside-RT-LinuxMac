@@ -165,6 +165,8 @@ pub(crate) fn make(device: &ID3D12Device) -> windows::core::Result<Detiler> {
     // SAFETY: the blob's own bytes; the root signature is inside the shader.
     unsafe {
         let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        // Counted for the orderly end, which waits for creations in flight (`crate::host::quiesce`).
+        let _creating = crate::host::quiesce::creating();
         let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
         let pso: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),

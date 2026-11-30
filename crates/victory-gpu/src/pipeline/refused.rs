@@ -335,7 +335,11 @@ pub(crate) fn retry(
     if !retry_on() || crate::memguard::deferred() || !lacks(code).is_empty() {
         return None;
     }
-    let made = create();
+    let made = {
+        // Counted for the orderly end, which waits for creations in flight (`crate::host::quiesce`).
+        let _creating = crate::host::quiesce::creating();
+        create()
+    };
     retried(shaders, &made);
     made.ok()
 }

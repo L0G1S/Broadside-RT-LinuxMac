@@ -213,6 +213,7 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
     // root signature is inside it. Two closed lists, sent in turn, whose
     // objects live until what was sent last has run.
     unsafe {
+        let creating = super::quiesce::creating();
         let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
         let pso: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
@@ -222,11 +223,15 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
             },
             ..Default::default()
         })?;
+        drop(creating);
         let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
             Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
             ..Default::default()
         })?;
+        // This thread sends under none of the submission's locks and does not wait for what it
+        // sent: the orderly end puts a fence of its own on the queue (`quiesce`, step 9).
+        super::quiesce::queue_made(super::quiesce::step::AWAKE, device, &queue);
         let mut sum: Option<ID3D12Resource> = None;
         device.CreateCommittedResource(
             &D3D12_HEAP_PROPERTIES {
@@ -279,6 +284,12 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
                 }
                 continue;
             }
+            // Each send is counted for the orderly end, and none begins once that is closing the
+            // card: its fence then has behind it all this thread ever sent (`quiesce`, step 8).
+            let Some(_sending) = super::quiesce::beside_unless_ending() else {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            };
             queue.ExecuteCommandLists(&lists[(value % 2) as usize..][..1]);
             value += 1;
             result = queue.Signal(&fence, value);

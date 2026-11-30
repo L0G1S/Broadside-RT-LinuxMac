@@ -49,6 +49,35 @@ fn commit_cap_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WARM_COMMIT_CAP").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_WARM_JOBS=<n>` (default: unset, which changes nothing): no more than n at a time in
+/// the three places that choose a count for themselves: the warm's own processes ([`run`]) and
+/// the threads of [`library_workers`], which [`make_giants`] and [`into_library`] take. Each
+/// process the warm starts makes a device on the card, and on a small card that, not the
+/// cores, is the limit that matters: two thirds of 20 cores is 13 devices at once. Unset, empty,
+/// 0 or not a number leaves every count as it was. An explicit `--jobs` of `victory warm` is
+/// kept and the smaller of the two is taken ([`warm_jobs`]); `precompile --jobs` limits the
+/// translation only and is not touched. The limit holds for each place by itself, not for their
+/// sum: with a ray tracing switch set a precompile makes its large pipelines on threads of its
+/// own process beside the warm's processes, so n processes and that one are at the card
+/// together. Read once.
+fn jobs_switch() -> Option<&'static str> {
+    static TEXT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    TEXT.get_or_init(|| std::env::var("VICTORY_WARM_JOBS").ok()).as_deref()
+}
+
+/// How many processes one of the three places takes: `chosen` (what it would take without the
+/// switch, `--jobs` or the cores' two thirds), at least one and, where `pipelines` is given,
+/// no more than that (a process with nothing to make is not started: 0 pipelines, 0 processes),
+/// then no more than `switch` (the text of `VICTORY_WARM_JOBS`) says. A text that is not a
+/// number above zero says nothing.
+fn warm_jobs(switch: Option<&str>, chosen: usize, pipelines: Option<usize>) -> usize {
+    let wanted = chosen.max(1).min(pipelines.unwrap_or(usize::MAX));
+    match switch.and_then(|text| text.trim().parse::<usize>().ok()).filter(|&n| n > 0) {
+        Some(limit) => wanted.min(limit),
+        None => wanted,
+    }
+}
+
 /// What one process may hold at most, in bytes: [`COMMIT_PER_CHILD`] for a chunk's process (40
 /// pipelines), and with lanes ([`lanes_on`]) that much plus [`child_bound`], as a fed process ends
 /// only once its memory has grown by the bound past what it held after its first list.
@@ -453,7 +482,11 @@ pub(crate) fn run(
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     all.truncate(limit.unwrap_or(usize::MAX));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    let asked_jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    let jobs = warm_jobs(jobs_switch(), asked_jobs, None);
+    if jobs < asked_jobs {
+        println!("VICTORY_WARM_JOBS: {jobs} processes, not {asked_jobs}");
+    }
     // `VICTORY_WARM_COMMIT_CAP=1`: no more processes than the free commit holds
     let jobs = if commit_cap_on() {
         let per_child = commit_per_child();
@@ -887,9 +920,11 @@ fn fill_library(dir: &Path, keys: &[String], fingerprint: &str, made: &[usize], 
     Ok(())
 }
 
+/// The threads [`into_library`] and [`make_giants`] make pipelines on: `jobs` or the cores' two
+/// thirds, no more than `VICTORY_WARM_JOBS` says ([`warm_jobs`]), and no more than `pipelines`.
 fn library_workers(jobs: Option<usize>, pipelines: usize) -> usize {
     let requested = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()) * 2 / 3);
-    requested.max(1).min(pipelines)
+    warm_jobs(jobs_switch(), requested, Some(pipelines))
 }
 
 /// The pipelines [`into_library`] makes, as numbers in the book (`keys`): those earlier runs drew
@@ -2057,6 +2092,42 @@ mod tests {
         // A fingerprint is compared without case; a word that is not one is a reason.
         assert!(bad_keys(&format!("{current} fp=1234567890ABCDEF x"), fp).contains(current.as_str()));
         assert!(bad_keys(&format!("{current} fp=nothex x"), other).contains(current.as_str()));
+    }
+
+    #[test]
+    fn the_switch_limits_the_processes_and_unset_changes_nothing() {
+        // unset, empty, 0 or not a number: what the caller chose, at least one
+        for text in [None, Some(""), Some("  "), Some("0"), Some("many"), Some("-2"), Some("1.5")] {
+            assert_eq!(warm_jobs(text, 13, None), 13, "{text:?}");
+            assert_eq!(warm_jobs(text, 0, None), 1, "{text:?}");
+            assert_eq!(warm_jobs(text, 13, Some(5)), 5, "{text:?}");
+            assert_eq!(warm_jobs(text, 13, Some(0)), 0, "{text:?}");
+        }
+        // 1, and a text with blanks around it
+        assert_eq!(warm_jobs(Some("1"), 13, None), 1);
+        assert_eq!(warm_jobs(Some(" 2 "), 13, Some(40)), 2);
+        // a limit above what the caller chose or above the pipelines lowers nothing
+        assert_eq!(warm_jobs(Some("64"), 13, None), 13);
+        assert_eq!(warm_jobs(Some("64"), 13, Some(3)), 3);
+        assert_eq!(warm_jobs(Some("64"), 13, Some(0)), 0);
+        // with `--jobs` the smaller of the two
+        assert_eq!(warm_jobs(Some("4"), 2, None), 2);
+        assert_eq!(warm_jobs(Some("2"), 4, None), 2);
+        // never more than the limit, never fewer than one where there is anything to make
+        assert_eq!(warm_jobs(Some("3"), 0, Some(9)), 1);
+    }
+
+    #[test]
+    fn without_the_switch_each_caller_gets_what_it_got_before() {
+        // `run`'s count: `jobs.unwrap_or(cores * 2 / 3).max(1)`
+        for (jobs, cores) in [(None, 20usize), (None, 1), (None, 2), (Some(0usize), 8), (Some(5), 20), (Some(40), 4)] {
+            let before = jobs.unwrap_or(cores * 2 / 3).max(1);
+            assert_eq!(warm_jobs(None, jobs.unwrap_or(cores * 2 / 3), None), before);
+        }
+        // `library_workers`' count: `requested.max(1).min(pipelines)`, and `make_giants` asks it with `None`
+        for (requested, pipelines) in [(13usize, 0usize), (13, 3), (0, 1), (64, 9), (2, 9), (1, 1)] {
+            assert_eq!(warm_jobs(None, requested, Some(pipelines)), requested.max(1).min(pipelines));
+        }
     }
 
     #[test]

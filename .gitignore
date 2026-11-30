@@ -93,3 +93,7 @@ Thumbs.db
 /victory-settings.*.txt
 # A mod's overlay settings (DLSS Enabler writes it into the folder the launcher runs from)
 /imgui.ini
+
+# Python's bytecode beside scripts and tests: written by a test run that does not set
+# PYTHONDONTWRITEBYTECODE=1, and then found by the policy check as a file of no allowed type.
+__pycache__/

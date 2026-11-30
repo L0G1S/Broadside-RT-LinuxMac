@@ -77,6 +77,9 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
             .filter(|p| !p.is_empty())
             .map(std::path::PathBuf::from),
     );
+    // Wine's appends need a lock (see `append_record`); asked now for the
+    // same reason.
+    crate::on_wine();
     let _ = ROOT.set(
         std::env::current_exe()
             .ok()
@@ -117,21 +120,108 @@ fn append_to_log(text: &str) {
 /// Appends `text` to `file` as one record. The record is built before the
 /// file is opened, and goes out in one `write`: `write_all` would retry a
 /// short write, and another report (or a line of the log's own writer)
-/// could land between its pieces. No lock is taken: this runs from an
-/// exception handler. A handle of its own in append mode: the log's writer
-/// keeps its file open too, and appends from both land whole, one after the
-/// other.
+/// could land between its pieces. No lock of ours is taken: this runs from
+/// an exception handler. A handle of its own in append mode: the log's
+/// writer keeps its file open too, and under Windows appends from both land
+/// whole, one after the other; under Wine only appends made here are kept
+/// apart, by the byte lock below.
 fn append_record(file: &std::path::Path, text: &str) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind, Write};
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let record = format!("unix time {now}, process {}\n{text}\n", std::process::id());
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(file)?;
-    if file.write(record.as_bytes())? == record.len() {
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(file)?;
+    // Windows moves to the end of the file and writes as one step. Wine does
+    // not: its `NtWriteFile` asks the file's size and then writes at that
+    // offset (`dlls/ntdll/unix/file.c`, read in the Wine of Proton
+    // Experimental 11.0-20261123b), so appends from several threads (or
+    // processes) wrote over each other and the file ended up shorter than
+    // its records added together. A small program that appended 8 KiB
+    // records from eight threads, with no layer in it, lost records the
+    // same way under plain Wine and under Proton, and lost none with a byte
+    // lock held around each write. The lock is on the append handle, one
+    // byte far past the end, where no data goes. It is the exclusion that
+    // helps and not the time a lock takes: with every thread locking a byte
+    // of its own the test failed 10 runs in 10. Only under Wine: Windows
+    // needs nothing, and a lock on a handle with append access alone has
+    // not been tried there.
+    let _serial = crate::on_wine().then(|| AppendLock::take(&file));
+    // Written through a shared reference, so the lock can keep borrowing it.
+    if (&file).write(record.as_bytes())? == record.len() {
         Ok(())
     } else {
         Err(Error::new(ErrorKind::WriteZero, "incomplete crash record append"))
+    }
+}
+
+/// An exclusive lock on one byte of a file, far beyond any end it will
+/// have, held while a record is appended (see [`append_record`]). Locks are
+/// the system's own, so they hold between threads and between processes,
+/// and they go with the handle if the holder dies. This runs from an
+/// exception handler, so it never waits for good: a holder that is stuck
+/// costs about two seconds, then the record goes out unlocked, as it did
+/// before. No allocation and no lock of ours.
+struct AppendLock<'a>(Option<&'a std::fs::File>);
+
+impl<'a> AppendLock<'a> {
+    /// Offset of the locked byte: 2^62, past any file.
+    const AT_HIGH: u32 = 0x4000_0000;
+
+    fn range() -> windows_sys::Win32::System::IO::OVERLAPPED {
+        // SAFETY: an all-zero `OVERLAPPED` is a valid one (no event, no
+        // pointer, offset 0).
+        let mut at: windows_sys::Win32::System::IO::OVERLAPPED = unsafe { std::mem::zeroed() };
+        at.Anonymous.Anonymous.OffsetHigh = Self::AT_HIGH;
+        at
+    }
+
+    fn take(file: &'a std::fs::File) -> Self {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+        use windows_sys::Win32::Storage::FileSystem::{
+            LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+        };
+        use windows_sys::Win32::System::Threading::Sleep;
+        for _ in 0..2000 {
+            let mut at = Self::range();
+            // SAFETY: `file` is open for the whole call; `at` is a local
+            // that outlives it, and the call is not overlapped.
+            let locked = unsafe {
+                LockFileEx(
+                    file.as_raw_handle(),
+                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    0,
+                    1,
+                    0,
+                    &mut at,
+                )
+            };
+            if locked != 0 {
+                return Self(Some(file));
+            }
+            // Anything but "someone else holds it" will not get better.
+            // SAFETY: no arguments; reads the calling thread's last error.
+            if unsafe { windows_sys::Win32::Foundation::GetLastError() } != ERROR_LOCK_VIOLATION {
+                break;
+            }
+            // SAFETY: no arguments to get wrong; sleeps this thread.
+            unsafe { Sleep(1) };
+        }
+        Self(None)
+    }
+}
+
+impl Drop for AppendLock<'_> {
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
+        if let Some(file) = self.0 {
+            let mut at = Self::range();
+            // SAFETY: `file` is the handle the lock was taken on, still
+            // open; `at` is a local that outlives the call.
+            unsafe { UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut at) };
+        }
     }
 }
 

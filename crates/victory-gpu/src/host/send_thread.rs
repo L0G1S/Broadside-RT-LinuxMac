@@ -254,6 +254,14 @@ pub(super) fn wait_idle() {
     STATS[3].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
+/// What [`wait_idle`] waits for, for the orderly end to wait for with a limit of its own
+/// (`quiesce`, its step 3): the thread has sent everything handed over so far. The closer holds
+/// the submission lock by then, so nothing more is handed over; like `wait_idle`'s callers it
+/// holds none of the locks a job that images takes.
+pub(super) fn idle() -> Box<dyn quiesce::Handed> {
+    Box::new(quiesce::Told { state: &STATE, moved: &IDLE, done: |state: &State| state.handed == state.done })
+}
+
 /// Whether a job comes in the order it was reserved in: its fence value is
 /// above the last job's, and a card plan number (non-zero) is not below the
 /// largest seen. `last` holds (last fence, largest plan number) and moves on
