@@ -488,8 +488,13 @@ static BESIDE: Gate = Gate::new();
 /// Around a driver call that makes or loads a pipeline or a root signature: counted for the
 /// orderly end, which waits for those in flight, and not begun once the end is closing the card
 /// (the thread then stands here; see "A thread at a gate" in this file's head, and H5). Held
-/// across the driver's call only, never across a lock or a wait of ours. With the switch unset:
-/// one read of it, and nothing.
+/// across the driver's call only, never across a lock or a wait of ours, with one exception that
+/// is said at its place: the library's load (`library::pipeline`) enters before the library's
+/// own locks and holds the passage across them, so that a thread which stands at the gate holds
+/// none of them; a counted load can therefore wait for another counted load or for a save, both
+/// of which end. Never entered from inside another passage: a thread counted here that came to
+/// the closed gate a second time would stand while counted, and the count would never come to
+/// nothing. With the switch unset: one read of it, and nothing.
 pub fn creating() -> Inside<'static> {
     if on() { MAKING.enter() } else { Inside(None) }
 }
