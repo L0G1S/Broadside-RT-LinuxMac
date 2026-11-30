@@ -8,9 +8,11 @@ without them use a folder that has neither). So are uname and df, for the prefli
 under /proc, /sys and /dev is a folder of the test's own (PLAY_PROTON_ROOT), with the files of a
 PRIME laptop in it unless a test changes them.
 """
+import hashlib
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import stat
 import sys
@@ -18,6 +20,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+import zipfile
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "scripts" / "play-proton.sh"
@@ -125,6 +128,19 @@ path=${@: -1}
 case $path in */cache*) f=$FAKE/df-cache ;; *) f=$FAKE/df-other ;; esac
 echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
 echo "/dev/x 1000000000 1 $(cat "$f") 1% /"
+"""
+
+# The curl the --fetch tests put first in the PATH: the real one for an address in the test's own folder (as a
+# file:// address), and for any other a loud failure with a status no real curl gives. Every address asked is
+# written down. (test_fetch_scripts.py has the same one for the scripts alone.)
+FETCH_CURL = r"""#!/usr/bin/env bash
+url=${@: -1}
+printf '%s\n' "$url" >> "$FAKE/curl-log"
+case $url in
+    "file://$FETCH_ROOT"/*) exec "$REAL_CURL" "$@" ;;
+esac
+echo "stand-in curl: the test reached for $url, which is not under $FETCH_ROOT" >&2
+exit 99
 """
 
 GB = 1024 * 1024  # in kB
@@ -1200,7 +1216,6 @@ class PlayProton(unittest.TestCase):
                                (("--speed", "2"), "--amd has no ray tracing on the RTX cores"), (("--speed", "5"), "--amd has no ray tracing"),
                                (("--speed", "6"), "--amd has no ray tracing"), (("--speed", "7"), "--amd has no ray tracing"),
                                (("--speed", "8"), "--amd has no ray tracing"),
-                               (("--fetch",), "--fetch gets NVIDIA's DLSS files, which --amd never asks for"),
                                (("--fg", "fsr4", "--series-s"), "for the Series X profile"),
                                (("--fg", "7"), "--fg is one of: ready none 2 3 4 5 6 off fsr4")):
             for dry in (True, False):
@@ -1221,6 +1236,425 @@ class PlayProton(unittest.TestCase):
             self.assertEqual(r.returncode, 2)
             self.assertIn(f"--fg {fg} is the AMD and Intel mode's: it goes with --amd", r.stderr)
         self.assertEqual(self.amd_dry("--dlss", "off", "--reflex", "off", "--no-rr", "--fg", "off")[0], self.amd_dry()[0])
+
+    # ---- --fetch: what this start needs and lacks, through the fetch scripts ----
+    # These run the real scripts/get-*.sh, as copies in a folder of the test's own beside a copy of the launcher
+    # (the launcher finds them by its own place), not stand-ins: a stand-in would hold the launcher to the
+    # calls it was told to expect, and the real ones hold it to the arguments they take and the folders
+    # they put files in, which is where a wiring goes wrong. The two scripts that pin SHA-256 values are
+    # copies in which each is the hash of bytes the test makes up (as test_fetch_scripts.py does), and a
+    # line at the top of every copy writes down that it was called and with what. One folder stands for
+    # every maker's server (VICTORY_FETCH_MIRROR), holding the three archives' files by the names the scripts
+    # ask for. A stand-in curl is first in the PATH: it runs the real one for an address in that folder and
+    # fails with status 99 for any other, so a --fetch that reached for a maker's server fails the test.
+
+    DLSS_TAG = "v2.14.16"
+    BASE = ["sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll",
+            "nvngx_dlss.dll", "nvngx_dlssg.dll"]
+    RR = ["sl.dlss_d.dll", "nvngx_dlssd.dll"]
+    LOADER, FRAMEGEN, UPSCALER = ("amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll",
+                                  "amd_fidelityfx_upscaler_dx12.dll")
+
+    def fetch_setup(self):
+        root = Path(self.tmp.name).resolve()
+        scripts = root / "launcher" / "scripts"
+        scripts.mkdir(parents=True)
+        self.mirror = root / "mirror"
+        self.mirror.mkdir()
+        self.fetch_script = scripts / "play-proton.sh"
+        shutil.copy(SCRIPT, self.fetch_script)
+
+        def copy(name, swaps):
+            text = (REPO / "scripts" / name).read_text()
+            for old, new in swaps.items():
+                self.assertEqual(text.count(old), 1, f"{old} is not pinned exactly once in {name}")
+                text = text.replace(old, new)
+            first, rest = text.split("\n", 1)
+            (scripts / name).write_text(first + "\nprintf '%s\\n' \"$(basename \"$0\") $*\" >> \"$FAKE/fetch-calls\"\n" + rest)
+            (scripts / name).chmod(0o755)
+
+        copy("get-nvidia-dlss.sh", {})
+        top = f"streamline-sdk-{self.DLSS_TAG}"
+        members = [(f"{top}/license.txt", b"Streamline licence, made by the test\n")]
+        members += [(f"{top}/bin/x64/{n}", f"release {n}".encode()) for n in self.BASE + self.RR]
+        members.append((f"{top}/bin/x64/DLSS.license.txt", b"DLSS licence, made by the test\n"))
+        with zipfile.ZipFile(self.mirror / f"streamline-sdk-{self.DLSS_TAG}.zip", "w") as z:
+            for name, data in members:
+                z.writestr(zipfile.ZipInfo(name), data, zipfile.ZIP_DEFLATED)
+        # AMD: two files by their names, flat, and the licence
+        self.amd_bytes = {self.LOADER: b"loader bytes made by the test", self.FRAMEGEN: b"frame generation bytes made by the test"}
+        pinned = dict(re.findall(r"\[(amd_\w+\.dll)\]=([0-9a-f]{64})", (REPO / "scripts/get-amd-fsr.sh").read_text()))
+        copy("get-amd-fsr.sh", {pinned[n]: hashlib.sha256(b).hexdigest() for n, b in self.amd_bytes.items()})
+        for n, b in self.amd_bytes.items():
+            (self.mirror / n).write_bytes(b)
+        (self.mirror / "license.md").write_bytes(b"AMD's licence, made by the test\n")
+        # Microsoft: the package, with the two DLLs
+        self.dxc_bytes = {"dxcompiler.dll": b"compiler bytes made by the test", "dxil.dll": b"signer bytes made by the test"}
+        text = (REPO / "scripts/get-dxc.sh").read_text()
+        old = dict(re.findall(r"\[(dx\w+\.dll)\]=([0-9a-f]{64})", text))
+        package = re.search(r"^package=([0-9a-f]{64})", text, re.M).group(1)
+        version = re.search(r"^version=(\S+)", text, re.M).group(1)
+        self.nupkg = self.mirror / f"microsoft.direct3d.dxc.{version}.nupkg"
+        with zipfile.ZipFile(self.nupkg, "w") as z:
+            for name, data in (("build/native/bin/x64/dxcompiler.dll", self.dxc_bytes["dxcompiler.dll"]),
+                               ("build/native/bin/x64/dxil.dll", self.dxc_bytes["dxil.dll"]),
+                               ("LICENSE-MS.txt", b"Microsoft's licence, made by the test\n")):
+                z.writestr(zipfile.ZipInfo(name), data, zipfile.ZIP_DEFLATED)
+        copy("get-dxc.sh", {old["dxcompiler.dll"]: hashlib.sha256(self.dxc_bytes["dxcompiler.dll"]).hexdigest(),
+                            old["dxil.dll"]: hashlib.sha256(self.dxc_bytes["dxil.dll"]).hexdigest(),
+                            package: hashlib.sha256(self.nupkg.read_bytes()).hexdigest()})
+        self.tool("curl", FETCH_CURL)
+        self.curl_log = self.fake / "curl-log"
+        self.cache_dxc = Path(self.tmp.name) / ".cache/victory-proton/dxc"
+
+    def fetch_run(self, *options, dlss="quality", dry=False, mirror=True, **more):
+        """A start through the launcher's copy. `mirror`: VICTORY_FETCH_MIRROR is in the shell, as a person sets it."""
+        extra = dict(FETCH_ROOT=str(self.mirror), FETCH_LOG=str(self.curl_log), REAL_CURL=shutil.which("curl"))
+        if mirror:
+            extra["VICTORY_FETCH_MIRROR"] = str(self.mirror)
+        extra.update(more)
+        cmd = self.command(*options, dry=dry, dlss=dlss)
+        cmd[0] = str(self.fetch_script)
+        return subprocess.run(cmd, env=self.environment(**extra), capture_output=True, text=True, timeout=120)
+
+    def fetch_calls(self):
+        return self.calls("fetch-calls")
+
+    def asked_of_curl(self):
+        return self.calls("curl-log")
+
+    def no_address_outside(self):
+        for url in self.asked_of_curl():
+            self.assertTrue(url.startswith(f"file://{self.mirror}/"), f"curl was asked for {url}")
+
+    def put_files(self, folder, names):
+        folder.mkdir(parents=True, exist_ok=True)
+        for n in names:
+            (folder / n).write_text("placeholder")
+
+    def dlss_folder(self):
+        return self.victory_folder() / "nvidia-sdk/Streamline/bin/x64"
+
+    def no_dxc_beside_victory(self):
+        (self.victory.parent / "dxcompiler.dll").unlink()
+
+    def started(self):
+        return (self.fake / "args").exists()
+
+    def test_fetch_with_nothing_missing_calls_no_script_and_says_what_it_found(self):
+        self.fetch_setup()
+        self.put_files(self.dlss_folder(), self.BASE + self.RR)
+        r = self.fetch_run("--fetch")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.fetch_calls(), [])
+        self.assertEqual(self.asked_of_curl(), [])
+        self.assertIn(f"--fetch: NVIDIA's DLSS files and Ray Reconstruction's two are in the prefix already: {self.dlss_folder()}", r.stdout)
+        self.assertIn("--fetch: DXC is beside victory.exe already, and is used as it is", r.stdout)
+        self.assertNotIn("warning", r.stderr)
+        self.assertTrue(self.started())
+        self.assertFalse(self.cache_dxc.exists())
+
+    def test_fetch_gets_nvidias_files_where_dlss_is_on_and_they_are_missing(self):
+        self.fetch_setup()
+        pfx = self.prefix / "pfx"
+        r = self.fetch_run("--fetch", "--no-rr")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.fetch_calls(), [f"get-nvidia-dlss.sh {pfx}"], "no Ray Reconstruction where it is off")
+        self.assertEqual(sorted(p.name for p in self.dlss_folder().glob("*.dll")), sorted(self.BASE))
+        self.assertEqual(self.asked_of_curl(), [f"file://{self.mirror}/streamline-sdk-{self.DLSS_TAG}.zip"])
+        self.assertIn("NVIDIA Streamline", r.stdout, "what a script says reaches the user")
+        self.assertIn("Licences:", r.stdout)
+        self.assertIn("--no-ray-reconstruction", (self.fake / "args").read_text())
+        self.no_address_outside()
+
+    def test_fetch_gets_ray_reconstructions_two_with_nvidias_where_it_is_on(self):
+        self.fetch_setup()
+        pfx = self.prefix / "pfx"
+        r = self.fetch_run("--fetch")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.fetch_calls(), [f"get-nvidia-dlss.sh --ray-reconstruction {pfx}"])
+        self.assertEqual(sorted(p.name for p in self.dlss_folder().glob("*.dll")), sorted(self.BASE + self.RR))
+        args = (self.fake / "args").read_text().splitlines()
+        self.assertIn("--ray-reconstruction", args)
+        self.assertNotIn("--no-ray-reconstruction", args)
+        self.assertNotIn("Super Resolution runs in its place", r.stderr)
+        self.assertEqual(len(self.asked_of_curl()), 1, "one download, not two")
+        self.no_address_outside()
+
+    def test_fetch_gets_ray_reconstruction_alone_where_the_rest_is_there_and_none_of_it_where_it_is_there(self):
+        self.fetch_setup()
+        pfx = self.prefix / "pfx"
+        self.put_files(self.dlss_folder(), self.BASE)
+        r = self.fetch_run("--fetch")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.fetch_calls(), [f"get-nvidia-dlss.sh --ray-reconstruction {pfx}"])
+        self.assertTrue((self.dlss_folder() / "nvngx_dlssd.dll").is_file())
+        # one of the two is none: both are looked for, as victory.exe does
+        (self.dlss_folder() / "sl.dlss_d.dll").unlink()
+        self.assertEqual(self.fetch_run("--fetch").returncode, 0)
+        self.assertEqual(len(self.fetch_calls()), 2)
+        self.assertTrue((self.dlss_folder() / "sl.dlss_d.dll").is_file())
+        # and with --no-rr, Ray Reconstruction's files are nobody's concern
+        (self.dlss_folder() / "sl.dlss_d.dll").unlink()
+        self.assertEqual(self.fetch_run("--fetch", "--no-rr").returncode, 0)
+        self.assertEqual(len(self.fetch_calls()), 2)
+
+    def test_fetch_puts_dxc_in_the_launchers_cache_and_never_in_the_titles_folder(self):
+        self.fetch_setup()
+        beside = self.game.parent / "victory.exe"
+        beside.write_text("placeholder")
+        self.victory = beside
+        (self.game.parent / "data").mkdir()
+        (self.game.parent / "data" / "a.bin").write_bytes(b"\0\1\2")
+
+        def snapshot():
+            return sorted((str(p.relative_to(self.game.parent)), p.read_bytes() if p.is_file() else None, p.stat().st_mtime_ns)
+                          for p in self.game.parent.rglob("*"))
+        before = snapshot()
+        self.assertIn("victory.exe", [n for n, _, _ in before])
+        r = self.fetch_run("--fetch", dlss="off")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(snapshot(), before, "the title's folder is as it was, byte for byte and in every time")
+        self.assertEqual(self.fetch_calls(), [f"get-dxc.sh {self.cache_dxc}"])
+        for n, b in self.dxc_bytes.items():
+            self.assertEqual((self.cache_dxc / n).read_bytes(), b)
+        win = "Z:" + str(self.cache_dxc).replace("/", "\\")
+        self.assertIn(f"VICTORY_DXC={win}", (self.fake / "args").read_text().splitlines())
+        self.assertIn("Microsoft's DirectX Shader Compiler", r.stdout)
+        # the next start, with no --fetch, finds it the way --dxc's folder is found, and says no warning
+        (self.fake / "args").unlink()
+        r = self.fetch_run(dlss="off", mirror=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.fetch_calls()), 1)
+        self.assertIn(f"VICTORY_DXC={win}", (self.fake / "args").read_text().splitlines())
+        self.assertNotIn("DXC is not beside victory.exe", r.stderr)
+        # and with --fetch again it is found, and no script is called
+        self.assertEqual(self.fetch_run("--fetch", dlss="off").returncode, 0)
+        self.assertEqual(len(self.fetch_calls()), 1)
+        self.no_address_outside()
+
+    def test_fetch_leaves_dxc_alone_where_it_is_beside_victory_exe_or_named(self):
+        self.fetch_setup()
+        # beside victory.exe: used as it is (victory.exe finds it itself, so no VICTORY_DXC)
+        r = self.fetch_run("--fetch", dlss="off")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.fetch_calls(), [])
+        self.assertFalse([a for a in (self.fake / "args").read_text().splitlines() if a.startswith("VICTORY_DXC=")])
+        self.no_dxc_beside_victory()
+        # --dxc wins: nothing is fetched, and the folder it names is the one used
+        named = Path(self.tmp.name) / "named"
+        self.put_files(named, ["dxcompiler.dll", "dxil.dll"])
+        r = self.fetch_run("--fetch", "--dxc", str(named), dlss="off")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.fetch_calls(), [])
+        self.assertIn("VICTORY_DXC=Z:" + str(named).replace("/", "\\"), (self.fake / "args").read_text().splitlines())
+        self.assertIn("--dxc names DXC's folder: nothing of Microsoft's is fetched", r.stdout)
+        # a --dxc folder without the two is refused as it is without --fetch, and nothing is fetched to fill it
+        empty = Path(self.tmp.name) / "empty"
+        empty.mkdir()
+        r = self.fetch_run("--fetch", "--dxc", str(empty), dlss="off")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("no dxcompiler.dll and dxil.dll in the folder --dxc names", r.stderr)
+        # a --set of the folder is passed on and not looked into
+        r = self.fetch_run("--fetch", "--set", "VICTORY_DXC=Z:\\elsewhere", dlss="off")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.fetch_calls(), [])
+        self.assertFalse(self.cache_dxc.exists())
+
+    def test_fetch_with_amd_gets_the_two_files_and_says_the_third_is_to_be_put_by_hand(self):
+        self.fetch_setup()
+        pfx = self.prefix / "pfx"
+        folder = self.victory_folder() / "amd-fidelityfx"
+        r = self.fetch_run("--amd", "--fg", "fsr4", "--fetch", dlss=None)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.fetch_calls(), [f"get-amd-fsr.sh {pfx}"], "no DLSS, no DXC (beside victory.exe), only AMD's")
+        for n, b in self.amd_bytes.items():
+            self.assertEqual((folder / n).read_bytes(), b)
+        self.assertIn(f"{self.UPSCALER} is not in {folder}", r.stderr)
+        self.assertIn("put it in that folder by hand", r.stderr)
+        self.assertIn("AMD's licence", r.stdout)
+        self.assertNotIn("--fg-type", (self.fake / "args").read_text())
+        self.assertTrue(self.started(), "the start goes on without the frame generation")
+        # put by hand, the next start finds the three, calls nothing and has it
+        (folder / self.UPSCALER).write_text("placeholder")
+        (self.fake / "args").unlink()
+        r = self.fetch_run("--amd", "--fg", "fsr4", "--fetch", dlss=None)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.fetch_calls()), 1)
+        self.assertIn(f"AMD's three files are there already: {folder}", r.stdout)
+        self.assertIn("--fg-type", (self.fake / "args").read_text())
+        self.assertNotIn("warning", r.stderr)
+        self.no_address_outside()
+
+    def test_fetch_with_amd_and_the_upscaler_already_in_the_folder_ends_with_the_frame_generation_on(self):
+        self.fetch_setup()
+        folder = self.victory_folder() / "amd-fidelityfx"
+        self.put_files(folder, [self.UPSCALER])
+        r = self.fetch_run("--amd", "--fg", "fsr4", "--fetch", dlss=None)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.fetch_calls()), 1)
+        self.assertNotIn("by hand", r.stderr)
+        self.assertEqual(r.stderr.count("warning"), 0)
+        self.assertIn("--fg-type", (self.fake / "args").read_text())
+
+    def test_fetch_with_amd_and_no_fsr_4_gets_nothing_of_nvidias_or_amds(self):
+        self.fetch_setup()
+        r = self.fetch_run("--amd", "--fetch", dlss=None)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.fetch_calls(), [])
+        self.assertTrue(self.started())
+        self.no_dxc_beside_victory()
+        r = self.fetch_run("--amd", "--fetch", dlss=None)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.fetch_calls(), [f"get-dxc.sh {self.cache_dxc}"])
+
+    def test_fetch_gets_all_that_a_start_lacks_in_one_start_and_nothing_twice(self):
+        self.fetch_setup()
+        self.no_dxc_beside_victory()
+        r = self.fetch_run("--fetch")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([c.split(" ")[0] for c in self.fetch_calls()], ["get-nvidia-dlss.sh", "get-dxc.sh"])
+        self.assertEqual(len(self.asked_of_curl()), 2)
+        (self.fake / "args").unlink()
+        self.assertEqual(self.fetch_run("--fetch").returncode, 0)
+        self.assertEqual(len(self.fetch_calls()), 2, "all there now: no script is called")
+        self.assertEqual(len(self.asked_of_curl()), 2)
+        self.no_address_outside()
+
+    def test_a_fetch_script_that_fails_stops_the_start_with_its_status(self):
+        self.fetch_setup()
+        self.no_dxc_beside_victory()
+        self.nupkg.write_bytes(b"not the package the script was told of")
+        r = self.fetch_run("--fetch")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("get-dxc.sh ended with status 1", r.stderr)
+        self.assertIn("the start is stopped", r.stderr)
+        self.assertIn("not the one this build was tested with", r.stderr, "what the script said is there")
+        self.assertFalse(self.started())
+        self.assertFalse(self.cache_dxc.exists(), "nothing half fetched is left")
+        self.assertTrue((self.dlss_folder() / "sl.interposer.dll").is_file(), "what an earlier script got whole stays")
+        self.assertFalse(list(self.logs().glob("run-record-*")), "nothing was started")
+        # a download that fails in curl: that status is the script's, and the launcher's
+        self.nupkg.unlink()
+        r = self.fetch_run("--fetch")
+        self.assertNotIn(r.returncode, (0, 2), r.stderr)
+        self.assertIn(f"get-dxc.sh ended with status {r.returncode}", r.stderr)
+        self.assertFalse(self.started())
+
+    def test_a_fetch_script_that_says_it_is_done_and_leaves_no_file_stops_the_start(self):
+        self.fetch_setup()
+        self.no_dxc_beside_victory()
+        (self.fetch_script.parent / "get-dxc.sh").write_text("#!/usr/bin/env bash\necho 'done, it says'\n")
+        r = self.fetch_run("--fetch", dlss="off")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn(f"DXC was fetched and dxcompiler.dll is not in {self.cache_dxc}: the start is stopped", r.stderr)
+        self.assertFalse(self.started())
+
+    def test_a_fetch_that_would_reach_a_makers_server_cannot_in_a_test(self):
+        self.fetch_setup()
+        for options, script, dlss in ((("--fetch",), "get-nvidia-dlss.sh", "quality"), (("--amd", "--fg", "fsr4", "--fetch"), "get-amd-fsr.sh", None)):
+            r = self.fetch_run(*options, dlss=dlss, mirror=False)
+            self.assertEqual(r.returncode, 99, r.stdout + r.stderr)
+            self.assertIn(f"{script} ended with status 99", r.stderr)
+            self.assertIn("stand-in curl: the test reached for https://", r.stderr)
+            self.assertFalse(self.started())
+        self.no_dxc_beside_victory()
+        r = self.fetch_run("--fetch", dlss="off", mirror=False)
+        self.assertEqual(r.returncode, 99, r.stdout + r.stderr)
+        urls = self.asked_of_curl()
+        self.assertEqual(len(urls), 3)
+        self.assertTrue(all(u.startswith("https://") and not u.startswith("https://" + str(self.mirror)) for u in urls), urls)
+
+    def test_fetch_hands_the_mirror_in_the_shell_to_the_scripts_alone(self):
+        self.fetch_setup()
+        r = self.fetch_run("--fetch", VICTORY_LEFT_OVER="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.asked_of_curl(), [f"file://{self.mirror}/streamline-sdk-{self.DLSS_TAG}.zip"])
+        self.assertIn(f"--fetch: VICTORY_FETCH_MIRROR={self.mirror} from your shell goes to the scripts below", r.stdout)
+        # said as the others are, but not for the mirror, which was used
+        self.assertIn("left out of this start, set in your shell: VICTORY_LEFT_OVER", r.stderr)
+        self.assertNotIn("VICTORY_FETCH_MIRROR", r.stderr)
+        env = [l for l in (self.fake / "env").read_text().splitlines() if l.startswith("VICTORY_")]
+        self.assertEqual(env, [], "the title's own environment holds none of the shell's VICTORY_ variables, the mirror included")
+
+    def test_a_mirror_in_the_shell_is_cleared_and_said_so_where_nothing_is_fetched(self):
+        self.fetch_setup()
+        r = self.fetch_run(dlss="off")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("left out of this start, set in your shell: VICTORY_FETCH_MIRROR", r.stderr)
+        self.assertEqual(self.fetch_calls(), [])
+        self.assertEqual(self.asked_of_curl(), [])
+        self.assertNotIn("VICTORY_FETCH_MIRROR", (self.fake / "env").read_text())
+        # --fetch with nothing to get does not take it either: nothing is called with it
+        r = self.fetch_run("--fetch", dlss="off")
+        self.assertNotIn("goes to the scripts below", r.stdout)
+
+    def test_dry_run_with_fetch_says_what_it_would_call_and_calls_none(self):
+        self.fetch_setup()
+        self.no_dxc_beside_victory()
+        pfx = self.prefix / "pfx"
+        before = sorted(str(p) for p in Path(self.tmp.name).rglob("*"))
+        r = self.fetch_run("--fetch", dry=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = [l for l in r.stdout.splitlines() if l.startswith("fetch call: ")]
+        self.assertEqual(len(calls), 2, r.stdout)
+        self.assertTrue(calls[0].endswith(f"{self.fetch_script.parent}/get-nvidia-dlss.sh --ray-reconstruction {pfx}"), calls[0])
+        self.assertTrue(calls[1].endswith(f"{self.fetch_script.parent}/get-dxc.sh {self.cache_dxc}"), calls[1])
+        self.assertIn(f"fetch mirror: VICTORY_FETCH_MIRROR={self.mirror}", r.stdout)
+        self.assertIn("VICTORY_DXC=Z:" + str(self.cache_dxc).replace("/", "\\"), r.stdout, "the arguments are those of a start that has fetched")
+        self.assertIn("arg --ray-reconstruction", r.stdout)
+        self.assertEqual(self.fetch_calls(), [])
+        self.assertEqual(self.asked_of_curl(), [])
+        self.assertEqual(sorted(str(p) for p in Path(self.tmp.name).rglob("*")), before, "nothing is made")
+        self.assertFalse(self.prefix.exists())
+        # AMD's, with the third file to come by hand
+        r = self.fetch_run("--amd", "--fg", "fsr4", "--fetch", dry=True, dlss=None)
+        self.assertIn(f"get-amd-fsr.sh {pfx}", r.stdout)
+        self.assertIn(f"{self.UPSCALER} would still be missing from {self.victory_folder() / 'amd-fidelityfx'}", r.stdout)
+        self.assertEqual(self.fetch_calls(), [])
+        # what is there is found, and no call is said
+        self.put_files(self.dlss_folder(), self.BASE + self.RR)
+        r = self.fetch_run("--fetch", dry=True)
+        self.assertEqual([l.split(": ")[1].split(" (")[0] for l in r.stdout.splitlines() if l.startswith("fetch call")], ["Microsoft's DXC, into this launcher's own folder"])
+        self.assertIn("fetch note: NVIDIA's DLSS files and Ray Reconstruction's two are in the prefix already", r.stdout)
+
+    def test_a_tool_fetches_nothing(self):
+        self.fetch_setup()
+        self.no_dxc_beside_victory()
+        cmd = self.command("--fetch", "--dry-run", dry=False)
+        cmd[0] = str(self.fetch_script)
+        r = subprocess.run(cmd + ["--tool", "config"], env=self.environment(FETCH_ROOT=str(self.mirror), FETCH_LOG=str(self.curl_log),
+                           REAL_CURL=shutil.which("curl")), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("fetch note: --tool starts nothing of the title's: nothing is fetched", r.stdout)
+        self.assertEqual(self.fetch_calls(), [])
+
+    def test_without_fetch_nothing_is_fetched_and_the_refusal_names_all_that_fetch_would_get(self):
+        self.fetch_setup()
+        self.no_dxc_beside_victory()
+        r = self.fetch_run(mirror=False)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("NVIDIA's DLSS files are not in the prefix: --fetch gets them (about 260 MB, NVIDIA's licences), "
+                      "with Ray Reconstruction's two files, and Microsoft's DXC, which is not found either (about 46 MB, Microsoft's licences), "
+                      "or --dlss off", r.stderr)
+        self.assertFalse(self.started())
+        # what it would not get is not named
+        (self.victory.parent / "dxcompiler.dll").write_text("placeholder")
+        r = self.fetch_run("--no-rr", mirror=False)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("(about 260 MB, NVIDIA's licences), or --dlss off", r.stderr)
+        self.assertEqual(self.fetch_calls(), [])
+        self.assertEqual(self.asked_of_curl(), [])
+        # the old sentences of the other starts
+        self.no_dxc_beside_victory()
+        r = self.fetch_run(dlss="off", mirror=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("DXC is not beside victory.exe and --dxc names none: the helpers Wine's compiler refuses stay off", r.stderr)
+        r = self.fetch_run("--amd", "--fg", "fsr4", dlss=None, mirror=False)
+        self.assertIn("AMD's loader and frame generation files are not found", r.stderr)
+        self.assertIn("this start has none (--fetch gets the loader and the frame generation file, about 30 MB, AMD's licence; "
+                      "the upscaler's file comes from AMD's own SDK)", r.stderr)
+        self.assertEqual(self.fetch_calls(), [])
 
     # ---- the stop signs, said while the run goes, and the window asked to close ----
 
