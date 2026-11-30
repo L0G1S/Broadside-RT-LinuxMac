@@ -636,10 +636,19 @@ notes are kept outside the repository.
   no render target and nothing that is already made, which is why own use sat
   above it for most of runs 3 and 4.
 
-Not known: whether any of this is the faults' cause; what vkd3d-proton said
-(its output was off in all four runs); whether this driver offers
-`VK_EXT_pageable_device_local_memory`, on which vkd3d-proton's fall-back to the
-PC's memory depends (`libs/vkd3d/memory.c`).
+Not known: whether any of this is the faults' cause, and what vkd3d-proton said
+(its output was off in all four runs).
+
+What the driver offers on this card (`vulkaninfo` outside Proton, 2026-11-30,
+driver 620.70.06): `VK_EXT_pageable_device_local_memory` and
+`VK_EXT_memory_priority`, both with their feature on. The first lets a driver
+move the card's memory out under pressure, by priority, and with it
+vkd3d-proton does not try a card-only allocation that failed again in the PC's
+memory (`libs/vkd3d/memory.c`). What the driver moved in the runs is not known.
+It also offers `VK_EXT_device_fault`, `VK_KHR_device_fault` and
+`VK_EXT_device_address_binding_report`, which vkd3d-proton's `fault` word reads
+when a device is lost. A new process on the idle desktop is given a budget of
+7.51 GiB of the card's 7.96.
 
 ### Under Wine, without a card (2026-11-30)
 
