@@ -68,7 +68,8 @@ Found in the code while writing this plan (read, not run):
    11.0-20261123b; `cmd.exe /c "exit 7"` answered 7). The layer finds the file,
    so under Proton a download looks done, and a restart looks started and the
    running game then ends itself. No exit status can tell. A restart without a shell already exists: `relaunch()` and
-   `wait_for_previous()` in `crates/victory-hle/src/modules/lifecycle.rs`.
+   `wait_for_previous()` in `crates/victory-hle/src/modules/lifecycle.rs`. It
+   is not the way under the Linux launcher (Phase 1, work item 2).
 3. The helper shaders the layer compiles at run time try the system's
    `D3DCompile` and then DXC (`crates/victory-gpu/src/hlsl.rs`; the fallback
    linux-proton.md calls "in a pull request of its own" has landed). Only
@@ -376,8 +377,17 @@ are skipped. Runs so far were started by hand, with a dozen variables.
    measured against its absence. Three launchers carrying the same lists will
    drift; moving the lists into `victory play` as named sets would end that,
    but it changes Windows too and is agreed first.
-2. F1's restarts under Wine: `relaunch()` and `wait_for_previous()` instead
-   of PowerShell, under Wine only and behind a switch the Linux launcher sets.
+2. F1's restarts under Wine: the Linux launcher does the restart (decided
+   2026-11-30). The menu writes a request and asks for an orderly end, in
+   which the layer waits, within limits well under the title's watchdog, for
+   what it has put on the card's queues before the process leaves; the
+   launcher then starts `victory.exe` again with the request's arguments.
+   Behind two switches the launcher sets, and with them unset every end is
+   today's, on Windows and under Wine. Under the launcher every end goes
+   that way, not only a restart. `relaunch()` and `wait_for_previous()` were
+   set aside for it: the launcher's own program would end while the title
+   lives on in a process it does not wait for, and its watching, its
+   record and its `--minutes` would end in the middle of the run.
 3. The downloads without PowerShell: `scripts/get-nvidia-dlss.sh` and
    `scripts/get-mfg-unlocker.sh` exist. Add Ray Reconstruction's two files to
    the first, and scripts for AMD's FidelityFX files and for DXC, with the
@@ -1047,7 +1057,7 @@ two macOS releases, with Rosetta's state on each written down.
 |---|---|
 | A vkd3d-proton or NVIDIA change brings a fault back or a new one (three so far came and went with the version) | D3: one recorded Proton build; a new one passes Phase 3's soak before the launcher takes it; small cases and reports upstream |
 | Wine's memory calls and faults keep the frame rate under Windows' on scenes limited by the processor | Phase 4 measures first; the existing view switches, then changes in the layer under Wine; the remaining gap named with its Wine change |
-| Everything that fetches or restarts goes through PowerShell, and Proton's stub of it reports success | Phase 1: scripts for every fetch, with the files themselves checked and never the exit status; `relaunch()` for the restarts |
+| Everything that fetches or restarts goes through PowerShell, and Proton's stub of it reports success | Phase 1: scripts for every fetch, with the files themselves checked and never the exit status; the Linux launcher does the restarts, after an orderly end of the layer's work on the card |
 | A helper shader that does not compile under Wine turns a part of the picture off without stopping anything | Phase 2: DXC in the prefix, the fallback for every helper, and the check that none is off |
 | 8 GB cards: NVIDIA's Linux driver does not spill to system RAM | budgets by card size (Phase 3); the Series S profile as the fallback; frame generation's room checked (Phase 7) |
 | Out of memory under Wine ends the run without a report | the launcher reads the kernel's line (Phase 3) |
