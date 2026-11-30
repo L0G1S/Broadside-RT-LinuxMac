@@ -1,0 +1,433 @@
+#!/usr/bin/env bash
+# The Linux counterpart of PLAY.cmd: runs `victory.exe play` under Proton with the options and
+# the --set lists PLAY.cmd passes (tests/linux/test_play_proton.py holds the two against each
+# other), in a prefix of its own, with what the runs under Proton were found to need.
+#
+#   scripts/play-proton.sh --game <folder or game_scarlett_master.exe> [options]
+#
+# What PLAY.cmd asks, with its defaults:
+#   --res 1440|1080to1440|4k|wide|ultrawide   --width <2560..7680>   (1440 high; not with --series-s)
+#   --series-s          the Series S profile        --window          not full screen
+#   --dlss quality|balanced|performance|dlaa|off    --no-rr           no Ray Reconstruction
+#   --fg ready|none|2..6                            --reflex boost|on|off
+#   --hdr  --hdr-white <80..1000>                   --fps <1..1000>   --ui band|stretch
+#   --speed 1..8        as PLAY.cmd numbers them: 1 fast (default), 3 plain, 4 the title's ray
+#                       tracing emulated, 2 and 5 to 8 on the RTX cores. Ray tracing is never on
+#                       unless asked for, as there
+#   --set NAME=VALUE    one switch more, as often as needed; it goes over everything here
+#   --precompile [all]  translate and build ahead, start nothing
+#
+# What Linux adds:
+#   --prefix <folder>   default: ~/.local/share/victory-proton/prefix
+#   --victory <file>    default: beside the title, else this checkout's release build
+#   --proton <folder>   default: Proton Experimental of the Steam libraries here
+#   --runner umu|proton default: umu-run where it is installed, else the Proton's own `proton run`
+#   --card <name>|any   the card by (a part of) its name; default: the NVIDIA one where there is
+#                       more than one card (a PRIME laptop)
+#   --vram-budget <MB>|auto|off   default auto, see below
+#   --dxc <folder>      DXC's dxcompiler.dll and dxil.dll, where they are not beside victory.exe
+#   --plain             none of the vkd3d-proton work-arounds, to measure each against its absence
+#   --null-sink         a sound device that goes nowhere, for a PC without one
+#   --no-input-method   Wine's X11 input method set aside in the prefix (see below)
+#   --proton-log        Proton's log, filtered, into the log folder
+#   --fetch             get NVIDIA's DLSS files into the prefix where they are missing
+#   --tool <words>      run `victory.exe <words>` in the same environment, for example --tool config;
+#                       takes all that follows it, so it goes last (after --dry-run too)
+#   --dry-run           print what would be run and set, and do nothing
+#
+# Differences from PLAY.cmd: nothing is asked, choices are not remembered, and what F1 saved is
+# left in its file (it goes over the options here, as it does for `victory play`; --set goes over
+# it). The title's folder is only read. A run is never ended by force from here.
+#
+# Ends with the program's own status, or with 3 where that was 0 and the kernel logged an Xid or an
+# out-of-memory kill during the run: the plan counts such a run as failed.
+set -euo pipefail
+
+die() { echo "play-proton: $*" >&2; exit 2; }
+say() { echo "play-proton: $*"; }
+warn() { echo "play-proton: warning: $*" >&2; }
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+repo=$(dirname "$here")
+
+game= victory= prefix=${XDG_DATA_HOME:-$HOME/.local/share}/victory-proton/prefix proton= runner=
+res=1440 width= series_s= window= dlss=quality rr=1 fg=ready hdr= hdr_white=203 fps=1000 ui=band
+reflex=boost speed=1 card=auto budget=auto dxc= plain= null_sink= no_im= proton_log= fetch= dry=
+precompile= every= tool=()
+sets=()
+
+need() { [[ $# -ge 2 && -n $2 ]] || die "$1 needs a value"; }
+while (($#)); do
+    case $1 in
+        --game) need "$@"; game=$2; shift ;;
+        --victory) need "$@"; victory=$2; shift ;;
+        --prefix) need "$@"; prefix=$2; shift ;;
+        --proton) need "$@"; proton=$2; shift ;;
+        --runner) need "$@"; runner=$2; shift ;;
+        --res) need "$@"; res=$2; shift ;;
+        --width) need "$@"; width=$2; shift ;;
+        --series-s) series_s=1 ;;
+        --window) window=1 ;;
+        --dlss) need "$@"; dlss=$2; shift ;;
+        --no-rr) rr= ;;
+        --fg) need "$@"; fg=$2; shift ;;
+        --hdr) hdr=1 ;;
+        --hdr-white) need "$@"; hdr_white=$2; shift ;;
+        --fps) need "$@"; fps=$2; shift ;;
+        --ui) need "$@"; ui=$2; shift ;;
+        --reflex) need "$@"; reflex=$2; shift ;;
+        --speed) need "$@"; speed=$2; shift ;;
+        --set) need "$@"; sets+=("$2"); shift ;;
+        --card) need "$@"; card=$2; shift ;;
+        --vram-budget) need "$@"; budget=$2; shift ;;
+        --dxc) need "$@"; dxc=$2; shift ;;
+        --plain) plain=1 ;;
+        --null-sink) null_sink=1 ;;
+        --no-input-method) no_im=1 ;;
+        --proton-log) proton_log=1 ;;
+        --fetch) fetch=1 ;;
+        --dry-run) dry=1 ;;
+        --precompile) precompile=1; if [[ ${2:-} == all ]]; then every=1; shift; fi ;;
+        --tool) shift; (($#)) || die "--tool needs a command"; tool=("$@"); break ;;
+        -h|--help) sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed -E '$d; s/^# ?//'; exit 0 ;;
+        *) die "not an option: $1 (--help lists them)" ;;
+    esac
+    shift
+done
+
+# ---- what was asked ----
+one_of() { local what=$1 got=$2; shift 2; local v; for v; do [[ $got == "$v" ]] && return 0; done; die "$what is one of: $*"; }
+# a whole number from $3 to $4 (no leading 0: the shell reads that as octal)
+whole() { [[ $2 =~ ^[1-9][0-9]{0,5}$ ]] && (($2 >= $3 && $2 <= $4)) || die "$1 is a whole number from $3 to $4"; }
+one_of --res "$res" 1440 1080to1440 4k wide ultrawide
+one_of --dlss "$dlss" quality balanced performance dlaa off
+one_of --fg "$fg" ready none 2 3 4 5 6
+one_of --reflex "$reflex" boost on off
+one_of --ui "$ui" band stretch
+[[ -z $runner ]] || one_of --runner "$runner" umu proton
+whole --fps "$fps" 1 1000
+whole --hdr-white "$hdr_white" 80 1000
+whole --speed "$speed" 1 8
+if [[ -n $width ]]; then
+    whole --width "$width" 2560 7680
+    ((width % 8 == 0)) || die "--width goes in steps of 8"
+    [[ -z $series_s ]] || die "the Series S profile has no picture size of its own: no --width with it"
+    [[ $res == 1440 ]] || die "--width is a size of its own: no --res with it"
+fi
+[[ $budget == auto || $budget == off ]] || whole --vram-budget "$budget" 2048 999999
+for s in "${sets[@]}"; do [[ $s =~ ^VICTORY_[A-Z0-9_]+= ]] || die "--set takes VICTORY_NAME=value, not: $s"; done
+
+# ---- the files ----
+exe_name=game_scarlett_master.exe
+[[ -n $game ]] || die "--game is missing: the folder of your own dump, or its $exe_name"
+[[ -d $game ]] && game=$game/$exe_name
+[[ -f $game ]] || die "no $exe_name at the place --game names"
+game=$(realpath -- "$game")
+game_dir=$(dirname "$game")
+case $game_dir/ in "$repo"/*) die "the title's files must not be inside this repository (docs/asset-policy.md)" ;; esac
+
+if [[ -z $victory ]]; then
+    for v in "$game_dir/victory.exe" "$repo/target/x86_64-pc-windows-msvc/release/victory.exe"; do
+        if [[ -f $v ]]; then victory=$v; break; fi
+    done
+fi
+[[ -n $victory && -f $victory ]] || die "no victory.exe: build it (docs/linux-proton.md), or name it with --victory"
+victory=$(realpath -- "$victory")
+
+steam=
+for s in "$HOME/.local/share/Steam" "$HOME/.steam/steam" "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"; do
+    if [[ -d $s/steamapps ]]; then steam=$s; break; fi
+done
+if [[ -z $proton ]]; then
+    # one recorded build: the one the notes' runs were made with (docs/linux-proton.md)
+    [[ -n $steam ]] && proton="$steam/steamapps/common/Proton - Experimental"
+fi
+[[ -n $proton && -f $proton/proton ]] || die "no Proton there: name its folder with --proton"
+if [[ -z $runner ]]; then
+    if command -v umu-run >/dev/null; then runner=umu; else runner=proton; fi
+fi
+[[ $runner != umu ]] || command -v umu-run >/dev/null || die "umu-run is not installed: --runner proton"
+
+winpath() { local p; p=$(realpath -m -- "$1"); printf 'Z:%s' "${p//\//\\}"; }
+
+pfx=$prefix/pfx
+user=steamuser
+[[ -d $pfx/drive_c/users/$user || ! -d $pfx/drive_c/users/$(id -un) ]] || user=$(id -un)
+home_v=$pfx/drive_c/users/$user/AppData/Local/victory
+logs=$home_v/logs
+
+# ---- the environment ----
+# names and values, in the order they are printed
+declare -a env_names=() env_values=()
+put() { env_names+=("$1"); env_values+=("$2"); }
+
+if [[ $runner == umu ]]; then
+    put GAMEID umu-default
+    put WINEPREFIX "$prefix"
+    put PROTONPATH "$proton"
+else
+    put STEAM_COMPAT_DATA_PATH "$prefix"
+    put STEAM_COMPAT_CLIENT_INSTALL_PATH "${steam:-$HOME/.local/share/Steam}"
+fi
+# a full Proton log reached 290 MB in one short run
+if [[ -n $proton_log ]]; then
+    put PROTON_LOG "-seh,-unwind"
+    put PROTON_LOG_DIR "$logs"
+else
+    put PROTON_LOG 0
+    put WINEDEBUG -all
+fi
+if [[ -z $plain ]]; then
+    # NVIDIA and vkd3d-proton wrap a 32-bit buffer offset with it and read past the buffer: Xid 13
+    # and 109 within 2 to 14 minutes on an RTX 4090, none since it is off. (On an RTX 5070 Laptop
+    # an Xid 13 still came with it off, after seven minutes: it is no cure there.)
+    put VKD3D_DISABLE_EXTENSIONS VK_NV_raw_access_chains
+    # vkd3d-proton takes the descriptor heap extension by default since 2026-10-22: Xid 31 in one
+    # cutscene, 4 of 4 runs through it without (vkd3d-proton#3197)
+    put VKD3D_CONFIG no_descriptor_heap
+fi
+# Steam sets NVIDIA's disk cache for its own games and nothing does here: every run compiled every
+# pipeline again. A size of 4 GiB and over is read into 32 bits, as if it were 0.
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/victory-proton
+put __GL_SHADER_DISK_CACHE 1
+put __GL_SHADER_DISK_CACHE_PATH "$cache/nvidia"
+put __GL_SHADER_DISK_CACHE_SIZE 4294967295
+put __GL_SHADER_DISK_CACHE_SKIP_CLEANUP 1
+put VKD3D_SHADER_CACHE_PATH "$cache/vkd3d"
+# a frame showed only when the workspace changed until it presented through gamescope's own layer
+if [[ ${XDG_CURRENT_DESKTOP:-} == gamescope || -n ${GAMESCOPE_WAYLAND_DISPLAY:-} ]]; then
+    put ENABLE_GAMESCOPE_WSI 1
+    put VK_LOADER_LAYERS_ENABLE VK_LAYER_FROG_gamescope_wsi_x86_64
+fi
+
+nvidia() { command -v nvidia-smi >/dev/null && timeout 15 nvidia-smi --query-gpu="$1" --format=csv,noheader,nounits 2>/dev/null | head -n 1; }
+nv_name=$(nvidia name || true) nv_total=$(nvidia memory.total || true) nv_used=$(nvidia memory.used || true)
+card_count=$(cat /sys/class/drm/card*/device/vendor 2>/dev/null | sort -u | wc -l || true)
+if [[ $card == auto ]]; then
+    card=any
+    if [[ -n $nv_name && $card_count -gt 1 ]]; then card=$nv_name; fi
+fi
+if [[ $card != any ]]; then
+    put VKD3D_FILTER_DEVICE_NAME "$card"
+    put DXVK_FILTER_DEVICE_NAME "$card"
+fi
+
+# ---- victory's own arguments, in PLAY.cmd's order ----
+args=(--res "$res" --dlss "$dlss" --fps "$fps")
+[[ -z $series_s ]] || args+=(--series-s)
+rr_missing=
+bin=$home_v/nvidia-sdk/Streamline/bin/x64
+if [[ $dlss != off && -n $rr && ! -f $bin/nvngx_dlssd.dll ]]; then
+    # Ray Reconstruction's two files are fetched by victory.exe through PowerShell, which is a stub
+    # under Proton that reports success and does nothing (docs/linux-macos-plan.md)
+    rr_missing=1
+fi
+if [[ $dlss != off ]]; then
+    if [[ -n $rr && -z $rr_missing ]]; then args+=(--ray-reconstruction); else args+=(--no-ray-reconstruction); fi
+fi
+case $fg in
+    none) args+=(--no-framegen-ready) ;;
+    ready) ;;
+    *) args+=(--framegen "$fg") ;;
+esac
+[[ -z $width ]] || args+=(--set "VICTORY_DISPLAY_WIDE=${width}x1440")
+[[ -z $hdr ]] || args+=(--hdr)
+[[ -z $hdr || $hdr_white == 203 ]] || args+=(--hdr-white "$hdr_white")
+[[ $ui != stretch ]] || args+=(--set VICTORY_UI_LETTERBOX=0)
+[[ $reflex == off ]] || args+=(--set "VICTORY_REFLEX=$reflex")
+[[ -n $window ]] || args+=(--set VICTORY_FULLSCREEN=1)
+rt_hw=
+case $speed in
+    2) rt=1 rt_hw=native-card ;;
+    4) rt=1 ;;
+    5) rt=1 rt_hw=1 ;;
+    6) rt=1 rt_hw=bound ;;
+    7) rt=1 rt_hw=native ;;
+    8) rt=1 rt_hw=check-native ;;
+    *) rt= ;;
+esac
+[[ -z $rt ]] || args+=(--set VICTORY_RT_NATIVE=1)
+[[ -z $rt_hw ]] || args+=(--set "VICTORY_RT_HW=$rt_hw")
+args+=(--set VICTORY_PIPELINE_SAMPLER_TABLE=1)
+if [[ $speed != 3 ]]; then
+    for s in \
+        PIPELINE_WAIT_ONCE=1 PIPELINE_WAIT_BACKLOG=64 PIPELINE_SLOW_WORKERS=8 \
+        TEXTURE_LOOK_ONCE=1 TEXTURE_READ_AHEAD=1 STAGING_NO_ZERO=1 \
+        SEND_COPIED_FIND=1 FILES_BUFFERED=1 \
+        MEMORY_FRESH=1 MEMORY_ARENAS_AHEAD=1 MEMORY_QUIET=1 \
+        MEMORY_LAND_SENT=1 MEMORY_ASK_RUNS=1 MEMORY_LEAN=1 \
+        MEMORY_DIRTY=1 MEMORY_BUFFER_FAULTS=1 MEMORY_FAULT_PAGES=40000 \
+        REFRESH_PROBE_US=300 DECLARE_ACROSS_LISTS=1 REFRESH_PROBE_TEXTURES=1 \
+        REFRESH_SPLIT=1 WAIT_SPLIT=1 DSTORAGE_STATS=1 \
+        PIPELINE_PIECES=1 PIPELINE_PIECES_REFUSE_UNTRANSLATED=1 PIPELINE_PIECES_ONLY=graphics \
+        REFRESH_SET=1 TITLE_WRITE_RANGE=1 UNDER_PARTS=1 SEND_THREAD=1; do
+        args+=(--set "VICTORY_$s")
+    done
+fi
+
+# ---- what only Linux needs, after PLAY.cmd's ----
+# DXC's HLSL 2018 for the helpers Wine's compiler refuses; a victory.exe without the switch ignores it
+args+=(--set VICTORY_DXC_HLSL_2018=1)
+if [[ -n $dxc ]]; then
+    [[ -f $dxc/dxcompiler.dll && -f $dxc/dxil.dll ]] || die "no dxcompiler.dll and dxil.dll in the folder --dxc names"
+    args+=(--set "VICTORY_DXC=$(winpath "$dxc")")
+elif [[ ! -f $(dirname "$victory")/dxcompiler.dll ]]; then
+    warn "DXC is not beside victory.exe and --dxc names none: the helpers Wine's compiler refuses stay off (scripts/get-dxc.ps1 says which version)"
+fi
+# NVIDIA's Linux driver does not move memory out to the PC's RAM as Windows does, so a budget above
+# what is free on the card is worse here. Measured in two runs on an 8 GB card: 0.5 and 1.5 GB were in
+# use on it beside what the layer counts as its own, and the layer filled any budget it was given. So
+# 2 GB less than what is free at the start. That this keeps a fault away was not shown: one came with
+# the card full at 6.3 GB and none with it full at 7.3. Larger cards are left to the system's budget.
+budget_mb=
+if [[ $budget == auto ]]; then
+    if [[ $nv_total =~ ^[0-9]+$ && $nv_used =~ ^[0-9]+$ ]] && ((nv_total <= 10240)); then
+        budget_mb=$(((nv_total - nv_used - 2048) / 100 * 100))
+        ((budget_mb >= 2048)) || budget_mb=2048
+    fi
+elif [[ $budget != off ]]; then
+    budget_mb=$budget
+fi
+[[ -z $budget_mb ]] || args+=(--set "VICTORY_VRAM_BUDGET_MB=$budget_mb")
+for s in "${sets[@]}"; do args+=(--set "$s"); done
+
+if ((${#tool[@]})); then
+    program=("$victory" "${tool[@]}")
+elif [[ -n $precompile ]]; then
+    program=("$victory" precompile "$(winpath "$game")" "${args[@]}")
+    [[ -z $every ]] || program+=(--every-pipeline)
+else
+    program=("$victory" play "$(winpath "$game")" "${args[@]}")
+fi
+if [[ $runner == umu ]]; then run=(umu-run); else run=("$proton/proton" run); fi
+
+if [[ -n $dry ]]; then
+    for i in "${!env_names[@]}"; do printf 'env %s=%s\n' "${env_names[$i]}" "${env_values[$i]}"; done
+    printf 'run %s\n' "${run[*]}"
+    for a in "${program[@]}"; do printf 'arg %s\n' "$a"; done
+    exit 0
+fi
+
+# ---- what this PC has ----
+if [[ ! -d $pfx && -z ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]]; then
+    die "no display, and no prefix yet: the first start of a prefix does not end without one"
+fi
+mem_mb=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)
+# one laptop of 32 GB, two starts from a fresh prefix: from 22 GB free it ran out (frames of up to
+# 21 s while it compiled, 3 fps after), from 27 GB it did not (0.5 s and 7 to 8 fps)
+((mem_mb >= 25000)) || warn "only $((mem_mb / 1024)) GB of memory are free: close other programs first (a browser above all)"
+map_count=$(cat /proc/sys/vm/max_map_count 2>/dev/null || echo 0)
+((map_count >= 262144)) ||
+    warn "vm.max_map_count is under 262144: the title keeps about 100,000 views of single pages and splits more off"
+[[ -e /dev/ntsync ]] || warn "no /dev/ntsync (a kernel of 6.14 or later has it): Wine's waits are slower without it"
+free_kb=$(df -Pk "$(dirname "$prefix")" 2>/dev/null | awk 'NR == 2 {print $4}' || true)
+[[ ! $free_kb =~ ^[0-9]+$ ]] || ((free_kb >= 20 * 1024 * 1024)) || warn "less than 20 GB of disk are free where the prefix is"
+kernel_log=1
+journalctl -k -n 1 -q >/dev/null 2>&1 || { kernel_log=; warn "the kernel's log cannot be read: an Xid or an out-of-memory kill will not be seen"; }
+# the title freezes on loading without a playback device (issue 305)
+sink_module=
+unload_sink() { [[ -z $sink_module ]] || pactl unload-module "$sink_module" >/dev/null 2>&1 || true; }
+trap unload_sink EXIT
+sound=
+command -v pactl >/dev/null && sound=$(timeout 10 pactl info 2>/dev/null || true)
+if [[ -n $sound ]]; then
+    if [[ -n $null_sink ]]; then
+        sink_module=$(pactl load-module module-null-sink sink_name=victory_null)
+        put PULSE_SINK victory_null
+    elif [[ $sound =~ (^|$'\n')Default\ Sink:\ ?(auto_null)?($|$'\n') ]]; then
+        die "no sound device: the title freezes on loading without one (--null-sink gives it one)"
+    fi
+else
+    warn "no sound server answers: the title freezes on loading without a playback device"
+fi
+
+for i in "${!env_names[@]}"; do export "${env_names[$i]}=${env_values[$i]}"; done
+# what the shell holds of the layer's own switches is not this start's
+cleared=()
+while IFS= read -r n; do unset "$n"; cleared+=("$n"); done < <(compgen -v VICTORY_ || true)
+((!${#cleared[@]})) || warn "left out of this start, set in your shell: ${cleared[*]} (--set passes one on)"
+mkdir -p "$prefix" "$cache/nvidia" "$cache/vkd3d"
+
+if [[ ! -d $pfx/drive_c ]]; then
+    say "making the prefix (once)"
+    "${run[@]}" cmd.exe /c ver >/dev/null 2>&1 || true
+    [[ -d $pfx/drive_c ]] || die "Proton made no prefix in $prefix"
+fi
+if [[ $dlss != off && ${#tool[@]} -eq 0 && ! -f $bin/sl.interposer.dll ]]; then
+    [[ -n $fetch ]] || die "NVIDIA's DLSS files are not in the prefix: --fetch gets them (about 260 MB, NVIDIA's licences), or --dlss off"
+    "$here/get-nvidia-dlss.sh" "$pfx"
+fi
+if [[ -n $rr_missing && ${#tool[@]} -eq 0 ]]; then
+    warn "Ray Reconstruction's two files are not in the prefix: Super Resolution runs in its place"
+fi
+if [[ -n $no_im ]]; then
+    # several threads that open Wine's X11 input method at once corrupted the heap here (docs/linux-proton.md)
+    "${run[@]}" reg.exe add 'HKCU\Software\Wine\X11 Driver' /v UseXIM /t REG_SZ /d N /f >/dev/null 2>&1 || true
+fi
+
+# ---- the run record ----
+stamp=$(date +%Y%m%d-%H%M%S)
+started=$(date '+%F %T')
+mkdir -p "$logs"
+record=$logs/run-record-$stamp.txt
+# the folder's name can be the title's, and a home folder's is a person's: both are taken out of what
+# is written down, since a record is made to be passed on
+masked() { local s=$1; s=${s//"$game_dir"/<the title\'s folder>}; s=${s//"$(winpath "$game_dir")"/<the title\'s folder>}; s=${s//"$HOME"/\~}; s=${s//"$(winpath "$HOME")"/\~}; printf '%s' "$s"; }
+{
+    echo "started $started"
+    ( . /etc/os-release 2>/dev/null; echo "distribution ${PRETTY_NAME:-unknown}" )
+    echo "kernel $(uname -r)"
+    echo "processor $(grep -m 1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ //'), $(nproc) threads"
+    echo "memory $(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo) MB, $mem_mb MB free at the start"
+    echo "card ${nv_name:-no NVIDIA card}, ${nv_total:-?} MB, ${nv_used:-?} MB in use at the start, driver $(nvidia driver_version || echo '?')"
+    if command -v vulkaninfo >/dev/null; then
+        timeout 15 vulkaninfo --summary 2>/dev/null | grep -E '^\s*(deviceName|driverInfo)\s' | sed 's/^\s*/vulkan /' || true
+    fi
+    echo "proton $(tail -n 1 "$proton/version" 2>/dev/null || echo unknown), runner $runner"
+    for c in vkd3d-proton dxvk nvapi; do echo "$c $(cat "$proton/files/lib/wine/$c/version" 2>/dev/null || echo unknown)"; done
+    echo "victory.exe sha256 $(sha256sum "$victory" | cut -d' ' -f1)"
+    echo "commit $(git -C "$repo" rev-parse --short HEAD 2>/dev/null || echo unknown) (of this script's checkout)"
+    for i in "${!env_names[@]}"; do echo "set $(masked "${env_names[$i]}=${env_values[$i]}")"; done
+    for a in "${program[@]}"; do echo "argument $(masked "$a")"; done
+} > "$record"
+
+# ---- the run ----
+inhibit=()
+# Wine's power requests do not reach the desktop: the screen blanked with a pad in hand
+if command -v systemd-inhibit >/dev/null; then
+    inhibit=(systemd-inhibit --what=idle:sleep --who=play-proton --why="a run" --mode=block)
+fi
+say "starting; its log goes to $logs"
+say "end it from its own window: Ctrl+C does nothing here while it runs"
+# (ignored here and so in what is started: a signal to the whole group would end Proton in the
+# middle of its work on the card, and force-killed runs were followed by an Xid that took a restart
+# of the PC)
+trap '' INT
+status=0
+"${inhibit[@]}" "${run[@]}" "${program[@]}" || status=$?
+trap - INT
+say "ended with status $status"
+
+# ---- what the kernel said meanwhile ----
+bad=
+if [[ -n $kernel_log ]]; then
+    kernel=$logs/kernel-$stamp.txt
+    journalctl -k --since "$started" --no-pager --no-hostname -q > "$kernel" 2>/dev/null || true
+    if grep -qE 'NVRM: Xid|NVRM: .*Xid \(' "$kernel"; then
+        bad=1
+        say "Xid lines from the graphics driver during the run: $kernel"
+        grep -E 'NVRM: .*Xid|NVRM: Xid' "$kernel" | sed -E 's/^.*(Xid \([^)]*\): [0-9]+).*/\1/' | sort | uniq -c | sed 's/^/  /'
+    fi
+    if grep -qiE 'out of memory|oom-kill' "$kernel"; then
+        bad=1
+        say "the kernel ran out of memory during the run: $kernel"
+    fi
+    echo "kernel lines $(masked "$kernel")" >> "$record"
+fi
+echo "ended $(date '+%F %T') status $status" >> "$record"
+say "the run's record and log: $logs"
+if [[ -n $bad ]]; then
+    say "an Xid or an out-of-memory kill is a failed run, whatever else it showed"
+    [[ $status -ne 0 ]] || status=3
+fi
+exit "$status"
