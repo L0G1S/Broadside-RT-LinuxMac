@@ -17,7 +17,9 @@ title is stable or playable under Proton.
 ## Building on Linux
 
 The pinned toolchain targets MSVC. With `clang`, `lld` and
-[cargo-xwin](https://github.com/rust-cross/cargo-xwin) installed:
+[cargo-xwin](https://github.com/rust-cross/cargo-xwin) installed, and LLVM's
+own tools (`llvm-ar`, `llvm-lib`: the `llvm` package, or rustup's `llvm-tools`
+component under those names):
 
 ```sh
 cargo install --locked cargo-xwin
@@ -160,8 +162,8 @@ these shaders.
 
 ## DLSS Super Resolution (checked without the title)
 
-`Get-NVIDIA-DLSS.cmd` and the built-in download run Windows PowerShell, which
-a Proton prefix does not have. `scripts/get-nvidia-dlss.sh` does the same on
+`Get-NVIDIA-DLSS.cmd` and the built-in download run Windows PowerShell, of which
+Proton has only Wine's stub: it does nothing and reports success. `scripts/get-nvidia-dlss.sh` does the same on
 Linux (curl and python3): it fetches NVIDIA's Streamline release from NVIDIA's
 GitHub and puts the eight files and NVIDIA's licences where `victory.exe`
 looks, `%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64` in the prefix.
@@ -215,6 +217,76 @@ as `winmm.dll` with `WINEDLLOVERRIDES='winmm=n,b'` (same setup as above,
 So on this setup MFG Unlocker does not give frame generation; FSR 3 frame
 generation is the way on RTX 20 and 30 cards. Why NGX refuses the feature
 under Proton was not found.
+
+## Checks on a dump's files, nothing of it started (2026-11-29)
+
+The checks of Phase 2 that read the title's files and run none of its code
+(docs/linux-macos-plan.md). Before and after, the dump's file names, sizes and
+times were the same.
+
+| | |
+|---|---|
+| System | Nobara 44, kernel 7.3.4, Ryzen AI 9 365, 32 GB |
+| Card and driver | GeForce RTX 5070 Laptop (8 GB), NVIDIA 620.70.06 |
+| Build | commit `50654c6`, cross-compiled on Linux with `cargo-xwin` 0.24.2 |
+| Proton | Proton Experimental 11.0-20261123b, `umu-launcher` 1.4.4, a new prefix |
+| Switches | none but those each line names |
+
+- The executable is the known build, unchanged (`victory run` without
+  `--execute`, which stops after binding): all its imports resolved, 98 by the
+  runtime, 417 by the host, 72 by the title's own DLLs, none missing. Both code
+  patches found their bytes.
+- `victory translate` (in the console's 64-lane form): 26,180 programs decoded and 25,789 of 25,790 emitted
+  (14,262 of vertex and pixel, 2,762 of 2,763 compute, 8,765 mesh) in 86 s on
+  20 threads. The one refused, a compute program, reads a lane mask that holds
+  lanes elsewhere (docs/wave64-folded.md). This is the Linux baseline: there is
+  no Windows run of the commit to set beside it.
+- Two whole runs of the translator into new cache folders (`victory bench
+  shaders`) gave the same bytes for every one of the 25,789. Its thread cycles
+  were all 0: `QueryThreadCycleTime` fails under Proton.
+- `translate --validate` with DXC's `dxil.dll`: 25,718 pass. The other 71 are
+  mesh programs whose outputs are over the 32 KiB limit, which
+  `emit/mesh_link.rs` takes down to what the pixel program reads when the
+  pipeline is made.
+- `victory precompile --shaders-only`: 25,789 translated and 196 not (195 are
+  no vertex, pixel, compute or mesh program, the other is the one above) in
+  62 s; a second one found all 25,789 cached, in 2 s. Both counted 25,985
+  shaders in 18 files, the total docs/findings.md has for `victory shaders`;
+  the README's 28,121 may count the pieces that earlier runs left as well (not
+  checked).
+- A pipeline made by the driver from every program, with `VICTORY_HOST_WAVE=32`
+  (the form a start uses on this card), one device, one thread:
+  `victory translate --pipelines --jobs 1`, with
+  `VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains`,
+  `VKD3D_CONFIG=no_descriptor_heap` and NVIDIA's disk cache on. All 25,789 were
+  made: 14,262 of vertex and pixel (a stub pixel program where one is needed),
+  2,762 of compute and 8,765 of mesh. It took 11 minutes with the cache
+  from an earlier run, and that earlier run 49 minutes. That one, which lacked
+  the variable, refused 405 compute programs: `Required WaveSize range [64, 64],
+  but supported range is [32, 32]`; they are the console's 64-lane form, which
+  a start does not use here. `victory precompile` takes the card's width by
+  itself (`host wave lanes min=32 max=32` in its log) and all its entries were
+  found again. These are not the title's own pipelines: its root signatures,
+  states and pairs of programs come only from a run. No `Xid`. The seven compute
+  programs that overflowed dxil-spirv's stack on another PC (below) are among
+  them and were made, with the vkd3d-proton this Proton brings (`30b0eb9bc`).
+
+Also seen:
+
+- Wine's `XOpenIM` in several threads at once corrupted the heap (`double free
+  or corruption (!prev)`, exit by SIGABRT). It came when several devices were
+  made at once, each on a thread of its own: 5 of 25 starts. With `UseXIM` set
+  to `N` in the prefix, none of 28. One core was read, and it has
+  `_XimOpenIM` on its stack in two threads; the others are taken for the same
+  and were not read.
+- Making a new prefix with no display did not end in five minutes.
+- The same evening a stress loop of ours (8 to 48 devices at once, each run
+  force-killed after 10 to 45 s, some fifty times) ended with `Xid 32` and
+  then `Xid 154` (`GPU recovery action changed from 0x0 (None) to 0x2 (OS
+  Reboot)`), and the PC had to be started again. There was no Xid in the four
+  hours before. Killing so many devices in the middle of compiling is the
+  likely cause and was not shown to be. The title was not part of it. Do not
+  force-kill runs that hold the card.
 
 ## Not tested
 

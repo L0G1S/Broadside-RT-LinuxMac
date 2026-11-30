@@ -1284,7 +1284,7 @@ mod tests {
         use crate::indirect::tests::WarpHarness;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC};
 
-        let mut gpu = WarpHarness::new().expect("a D3D12 WARP adapter");
+        let Some(mut gpu) = WarpHarness::new() else { return };
         let pass = make_neutral(&gpu.device).unwrap();
         let (initial, initial_bytes, _) = gpu.shared_buffer(256);
         let (readback, readback_bytes, _) = gpu.shared_buffer(256);
