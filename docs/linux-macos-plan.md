@@ -174,7 +174,7 @@ Every phase below ends in checks at one or more of these levels:
 | Level | What | Needs |
 |---|---|---|
 | L0 | builds; clippy and tests pass; the policy check passes | nothing of the game, no GPU |
-| L1 | a tool check: `victory upscaler-check`, `shader-model`, `pads`, `config`, or the GPU tests, run under the platform's runtime | the runtime and a GPU, no game files |
+| L1 | a tool check: `victory upscaler-check`, `shader-model`, `pads`, `config`, or the GPU tests, run under the platform's runtime | the runtime and a GPU; no game files, but for Phase 2's `translate` and precompile and M0's converter, which read the user's dump and start nothing of it |
 | L2 | the title reaches its menu, then its world | the user's dump |
 | L3 | the feature does what it does on Windows, shown by its own log lines, counters or the F3 panel | the title |
 | L4 | soak: ten runs of 30 minutes and one of two hours without a fault | the title, hours |
@@ -287,10 +287,17 @@ until 2026-11-29; it is now, and the token in it was never committed.
    under Wine is fixed or named with its reason. On 2026-11-29, 90 failed under
    Wine 11.22 without a display: about 50 in `victory-shader` panic without a
    shader model 6.6 device where they should return early; the RTX-cores
-   passes do not compile; four in `watch.rs` (below); two need a window.
-   The four in `watch.rs` fail under Proton too, on how Wine answers for
-   placeholders. They are about what the layer believes the title wrote, so
-   they come before any speed work (Phase 4).
+   passes do not compile; four in `watch.rs`; two need a window.
+   The four in `watch.rs` failed under Proton too. Looked into the same day,
+   they are the tests' own: Wine answers `STATUS_INVALID_INFO_CLASS` to
+   `MemoryRegionInformationEx`, so there the layer goes by the runtime's record
+   of what it reserved, and these tests make placeholders that nobody records.
+   Told of them as the runtime tells, they pass (Wine and Proton, ten runs
+   each; broken on purpose, the same four fail). Found on the way, and real: a
+   placeholder part released by its own address stays in that record, so it is
+   still taken for a hole. `VICTORY_PLACEHOLDER_PARTS=1` corrects it, off by
+   default; whether the title releases parts that way needs a run of it. Both
+   changes wait on a branch of their own.
 4. The run record, made by the launcher (Phase 1) into the log folder before
    the start: distribution, kernel, driver, Mesa, the Proton build and its
    bundled versions (`files/lib/wine/*/version`), the card it will render on,
@@ -349,6 +356,14 @@ are skipped. Runs so far were started by hand, with a dozen variables.
      layer when it runs inside gamescope; the card by name on a PRIME laptop;
    - Proton's log off unless asked for, and filtered when on (a full one
      reached 290 MB in one short run);
+   - a prefix made with the display there: without one Proton's first start
+     of a prefix did not end in five minutes (2026-11-29);
+   - Wine's X11 input method set aside in the launcher's own prefix
+     (`HKCU\Software\Wine\X11 Driver`, `UseXIM` = `N`) if the soak finds it
+     is needed: several threads that open it at once corrupted the heap here
+     (`double free or corruption`, the one core has `XOpenIM` on its stack),
+     and the title has many threads. Not seen in the title, which has not run
+     here;
    - `systemd-inhibit` around the run: Wine's power requests do not reach the
      desktop, and the screen blanks with a pad in hand;
    - a check that a sound server answers, and a null sink for runs without a
@@ -396,7 +411,7 @@ so far: an illegal instruction in NVIDIA's compiler with an older
 vkd3d-proton; a stack overflow in dxil-spirv on seven compute shaders, which
 vkd3d-proton master did not have and which two corrections in the translator
 have since been shown to avoid for one of the seven at the normal stack size
-(the other six are still to be checked); `no host pipeline library: pipelines
+(on 2026-11-29 all seven became pipelines on the laptop, linux-proton.md); `no host pipeline library: pipelines
 are not kept` (item 4 above); vkd3d-proton's cache refusing a second writer
 during `--preload`, which the first start of every new build now runs; Wine's
 own `d3dcompiler_47` refusing several helpers or dropping their root
@@ -535,7 +550,9 @@ page-mapping copies), and `pool` or `1` adds the title's own mapping calls.
 
 **Work.**
 
-1. Measure first. `perf record -g` on the slow scenes, with the time split by
+1. Measure first. `VICTORY_FRAME_BOUND` will not show how long a thread
+   ran: `QueryThreadCycleTime` fails under Proton (measured with a small
+   program), and the column stays empty. `perf record -g` on the slow scenes, with the time split by
    call: `NtGetWriteWatch`, `NtProtectVirtualMemory`, `NtQueryVirtualMemory`,
    fault dispatch, the Wine server. Per frame, the layer's own stage times in
    full. The numbers go into linux-proton.md before anything is changed.
