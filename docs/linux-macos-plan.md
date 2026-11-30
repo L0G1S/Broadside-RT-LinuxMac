@@ -196,7 +196,9 @@ A check passes only with its evidence written down. Each run gets a record in
 - the kernel's `Xid` and out-of-memory lines from the run's time, if any;
 - what was not checked.
 
-Stop signs in any run: an `Xid` line in `journalctl -k`; the title's watchdog
+Stop signs in any run: an `Xid` line in `journalctl -k`; NVIDIA's `Failed to
+insert new mapping node` there (about three minutes before the `Xid` in both
+runs of the laptop that had one, in neither that had none); the title's watchdog
 stop (`docs/crash-addresses.md`); `DXGI_ERROR_DEVICE_REMOVED` or `HUNG` in the
 layer's log; `has overflowed its stack` on stderr; pipelines that stay "being
 made". A run that shows one is a failed run, whatever else it showed.
