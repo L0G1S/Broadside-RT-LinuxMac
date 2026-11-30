@@ -22,15 +22,16 @@
 #   --victory <file>    default: beside the title, else this checkout's release build
 #   --proton <folder>   default: Proton Experimental of the Steam libraries here
 #   --runner umu|proton default: umu-run where it is installed, else the Proton's own `proton run`
+#   --amd               the AMD and Intel mode, LaunchAMD.bat's: see below
 #   --card <name>|any   the card by (a part of) its name; default: the NVIDIA one where there is
-#                       more than one card (a PRIME laptop)
+#                       more than one card (a PRIME laptop); with --amd the AMD or Intel one
 #   --vram-budget <MB>  VICTORY_VRAM_BUDGET_MB; none unless it is asked for (see below)
 #   --dxc <folder>      DXC's dxcompiler.dll and dxil.dll, where they are not beside victory.exe
 #   --plain             none of the vkd3d-proton work-arounds, to measure each against its absence
 #   --null-sink         a sound device that goes nowhere, for a PC without one
 #   --no-input-method   Wine's X11 input method set aside in the prefix (see below)
 #   --proton-log        Proton's log, filtered, into the log folder
-#   --fetch             get NVIDIA's DLSS files into the prefix where they are missing
+#   --fetch             get NVIDIA's DLSS files into the prefix where they are missing (not with --amd)
 #   --close-on-fault    at the first stop sign (below) ask the title's window to close, once
 #   --minutes <N>       ask the same after N minutes (1 to 1440), whether or not a sign came
 #   --tool <words>      run `victory.exe <words>` in the same environment, for example --tool config;
@@ -51,11 +52,43 @@
 # refused at the start. The window asked is one that was not there before the start and whose
 # process' command line holds victory.exe's file name, and no other.
 #
+# --amd, for a PC whose card is an AMD or Intel one (LaunchAMD.bat's counterpart; the test
+# tests/linux/test_play_proton.py holds the two against each other as it does PLAY.cmd):
+#   - the game's own upscaling: --dlss off, and no Ray Reconstruction, NVIDIA frame generation,
+#     Reflex or ray tracing on the RTX cores. What asks for one is refused: --dlss other than off,
+#     --fg ready, none or 2 to 6, --reflex boost or on, --speed 2 and 5 to 8, --fetch (it gets DLSS's
+#     files). --speed 1, 3 and 4 are as without it, and the title's ray tracing is emulated only.
+#   - --fg off (the default) or --fg fsr4: AMD FSR 4 frame generation, 2x, experimental, the Series X
+#     profile only (not with --series-s). It needs AMD's loader and frame generation files in one
+#     folder with the upscaler's: where victory.exe looks (the prefix's victory/amd-fidelityfx, then a
+#     fidelityfx or amd-sdk/FidelityFX/bin folder or the files themselves beside victory.exe). Where
+#     they are not there the start has none, and says so. Nothing here gets them yet: victory.exe's
+#     get-fsr goes through PowerShell, which is a stub under Proton, and --fetch will get them later.
+#     A --set VICTORY_FIDELITYFX_DIR=... is not looked into: it is passed and victory.exe says.
+#   - the frame generation unlocker (an NVIDIA mod) is set to nothing, over what F1 saved.
+#   - the rows of F1's saved choices that are NVIDIA's (the DLSS mode, Ray Reconstruction, frame
+#     generation and its type, Reflex, the RTX cores) are taken out of victory-settings.txt in the
+#     prefix's victory folder, where it is there and before every start, since a DLSS row left in
+#     would turn DLSS back on over --dlss off. Every other line stays byte for byte, the file is not
+#     made where it is not there, and --dry-run says what would go and changes nothing. A row is
+#     found as victory.exe reads one (the name before the first = without its blanks) in any case of
+#     letters, as the .bat's findstr does. The rows the .bat takes over for its own choices (the picture
+#     size, the cap, the console, HDR, the window, the interface, the title's ray tracing) are left in
+#     the file: here nothing is remembered, and F1's saved rows go over the options anyway.
+#   - nvidia-smi is not asked: no NVIDIA driver, card or Reflex is judged, and a laptop's NVIDIA card
+#     is not woken for it. The card that renders, without --card, is the AMD or Intel one where there
+#     is one such card beside another maker's (the plan's Phase 12: the laptop's Radeon, by name): its
+#     maker's name is the filter, since /sys has no card names. Two or more such cards are not decided
+#     (--card <name> says). --check judges the PC so. The work-arounds found on NVIDIA cards stay as
+#     they are (--plain leaves them out); the kernel's log is still read for NVIDIA's stop signs and
+#     out-of-memory kills only: an AMD or Intel card's own faults are not looked for yet.
+#   Never tried on an AMD or Intel card.
+#
 # The preflight, before every start (the same lines with --check): a warning where memory is under 25
 # GB free, swap and zram together under 8 GB, vm.max_map_count under 262144, /dev/ntsync is absent,
 # the disk is under 20 GB free where the prefix goes or under 8 GB where the caches go, the kernel
 # is older than 6.7 (the write watch's tracking), the NVIDIA driver is older than 615 (Reflex; not
-# with --reflex off), the kernel's log cannot be read, no sound server answers, which of several
+# with --reflex off or --amd), the kernel's log cannot be read, no sound server answers, which of several
 # makers' cards renders is not decided, or the card that renders has no screen on it (every frame
 # crosses to the other card). A refusal where there is no display and no prefix yet, no sound
 # device (--null-sink gives one), or --close-on-fault or --minutes cannot work (no kernel's log for
@@ -83,12 +116,15 @@ repo=$(dirname "$here")
 game= victory= prefix=${XDG_DATA_HOME:-$HOME/.local/share}/victory-proton/prefix proton= runner=
 res=1440 width= series_s= window= dlss=quality rr=1 fg=ready hdr= hdr_white=203 fps=1000 ui=band
 reflex=boost speed=1 card=auto budget= dxc= plain= null_sink= no_im= proton_log= fetch= dry=
-precompile= every= close_on_fault= minutes= check= tool=()
+precompile= every= close_on_fault= minutes= check= amd= given=' ' tool=()
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/victory-proton
 sets=()
 
 need() { [[ $# -ge 2 && -n $2 ]] || die "$1 needs a value"; }
 while (($#)); do
+    # which options were asked for, whatever value they have: with --amd their defaults are other ones,
+    # and a default is not told from the same word asked
+    case $1 in --dlss|--fg|--reflex) given+="$1 " ;; esac
     case $1 in
         --game) need "$@"; game=$2; shift ;;
         --victory) need "$@"; victory=$2; shift ;;
@@ -109,6 +145,7 @@ while (($#)); do
         --reflex) need "$@"; reflex=$2; shift ;;
         --speed) need "$@"; speed=$2; shift ;;
         --set) need "$@"; sets+=("$2"); shift ;;
+        --amd) amd=1 ;;
         --card) need "$@"; card=$2; shift ;;
         --vram-budget) need "$@"; budget=$2; shift ;;
         --dxc) need "$@"; dxc=$2; shift ;;
@@ -135,7 +172,12 @@ one_of() { local what=$1 got=$2; shift 2; local v; for v; do [[ $got == "$v" ]] 
 whole() { [[ $2 =~ ^[1-9][0-9]{0,5}$ ]] && (($2 >= $3 && $2 <= $4)) || die "$1 is a whole number from $3 to $4"; }
 one_of --res "$res" 1440 1080to1440 4k wide ultrawide
 one_of --dlss "$dlss" quality balanced performance dlaa off
-one_of --fg "$fg" ready none 2 3 4 5 6
+if [[ -z $amd ]]; then
+    [[ $fg != off && $fg != fsr4 ]] || die "--fg $fg is the AMD and Intel mode's: it goes with --amd"
+    one_of --fg "$fg" ready none 2 3 4 5 6
+else
+    one_of --fg "$fg" ready none 2 3 4 5 6 off fsr4
+fi
 one_of --reflex "$reflex" boost on off
 one_of --ui "$ui" band stretch
 [[ -z $runner ]] || one_of --runner "$runner" umu proton
@@ -147,6 +189,20 @@ if [[ -n $width ]]; then
     ((width % 8 == 0)) || die "--width goes in steps of 8"
     [[ -z $series_s ]] || die "the Series S profile has no picture size of its own: no --width with it"
     [[ $res == 1440 ]] || die "--width is a size of its own: no --res with it"
+fi
+if [[ -n $amd ]]; then
+    # LaunchAMD.bat always passes --dlss off and gives DLSS, Ray Reconstruction, NVIDIA frame generation,
+    # Reflex and the RTX cores no switch at all. What asks for the opposite is a contradiction; what asks
+    # for what --amd does anyway (--dlss off, --reflex off, --no-rr) is not.
+    [[ $given == *" --dlss "* ]] || dlss=off
+    [[ $dlss == off ]] || die "--amd has no DLSS, the game's own upscaling runs: no --dlss $dlss with it (--dlss off is what it does)"
+    [[ $given == *" --fg "* ]] || fg=off
+    case $fg in off|fsr4) ;; *) die "--amd has no NVIDIA frame generation: no --fg $fg with it (--fg off or fsr4)" ;; esac
+    [[ $given == *" --reflex "* ]] || reflex=off
+    [[ $reflex == off ]] || die "--amd has no Reflex: no --reflex $reflex with it (--reflex off is what it does)"
+    case $speed in 2|5|6|7|8) die "--amd has no ray tracing on the RTX cores: no --speed $speed with it (1, 3 and 4 are left)" ;; esac
+    [[ -z $fetch ]] || die "--fetch gets NVIDIA's DLSS files, which --amd never asks for, and AMD's files are not fetched from here yet: put them by hand where --help says"
+    [[ $fg != fsr4 || -z $series_s ]] || die "AMD FSR 4 frame generation is for the Series X profile: no --fg fsr4 with --series-s"
 fi
 [[ -z $budget ]] || whole --vram-budget "$budget" 2048 999999
 [[ -z $minutes ]] || whole --minutes "$minutes" 1 1440
@@ -167,6 +223,8 @@ for s in "${sets[@]}"; do [[ $s =~ ^VICTORY_[A-Z0-9_]+= ]] || die "--set takes V
 # the root of /proc, /sys and /dev, for the tests: a folder of stand-in files where they are read here
 proot=${PLAY_PROTON_ROOT:-}
 check_refused=0 check_warned=0
+# --amd's card: how many AMD and Intel cards are listed, the one chosen, its maker's name and PCI vendor
+amd_n=0 amd_picked= amd_maker= amd_vendor=
 # one check's outcome: its level (ok, note, warn or refuse), what it looked at, what it makes of it. In
 # a start a warn is said as a warning and a refuse ends it with the sentence; ok and note say nothing.
 # In --check every one is said, and a refuse is counted, not taken.
@@ -191,13 +249,31 @@ gb() { echo $((($1 + 524288) / 1048576)); }
 nvidia() { command -v nvidia-smi >/dev/null && timeout 15 nvidia-smi --query-gpu="$1" --format=csv,noheader,nounits 2>/dev/null | head -n 1; }
 # the NVIDIA card's own words, how many makers' cards there are, and the card a start renders on
 look_at_cards() {
-    nv_name=$(nvidia name || true) nv_total=$(nvidia memory.total || true) nv_used=$(nvidia memory.used || true)
-    nv_driver=$(nvidia driver_version || true)
+    if [[ -n $amd ]]; then
+        # --amd asks nvidia-smi nothing: no NVIDIA card is judged, and on a laptop the query would wake the
+        # NVIDIA card that renders nothing
+        nv_name= nv_total= nv_used= nv_driver=
+    else
+        nv_name=$(nvidia name || true) nv_total=$(nvidia memory.total || true) nv_used=$(nvidia memory.used || true)
+        nv_driver=$(nvidia driver_version || true)
+    fi
     card_count=$(cat "$proot"/sys/class/drm/card*/device/vendor 2>/dev/null | sort -u | wc -l || true)
     card_asked=$card
     if [[ $card == auto ]]; then
         card=any
-        if [[ -n $nv_name && $card_count -gt 1 ]]; then card=$nv_name; fi
+        if [[ -n $amd ]]; then
+            # the AMD and Intel cards listed (of both makers together), and the one to render on where there
+            # is one of them beside another maker's. /sys holds no card names, so the maker's own word is the
+            # name asked for: RADV's and ANV's device names begin with AMD and Intel
+            local d vendor
+            amd_n=0 amd_picked= amd_vendor=
+            for d in "$proot"/sys/class/drm/card*; do
+                [[ ${d##*/} != *-* && -f $d/device/vendor ]] || continue
+                vendor=$(<"$d/device/vendor")
+                case $vendor in 0x1002) amd_n=$((amd_n + 1)) amd_vendor=$vendor amd_maker=AMD ;; 0x8086) amd_n=$((amd_n + 1)) amd_vendor=$vendor amd_maker=Intel ;; esac
+            done
+            if ((amd_n == 1 && card_count > 1)); then card=$amd_maker amd_picked=1; fi
+        elif [[ -n $nv_name && $card_count -gt 1 ]]; then card=$nv_name; fi
     fi
 }
 
@@ -207,7 +283,7 @@ look_at_cards() {
 # A card that --card names and is not the NVIDIA one cannot be told apart in /sys, which holds no
 # names, only makers.
 cards_and_outputs() {
-    local d name maker vendor driver o connected on_nvidia=() renders=
+    local d name maker vendor driver o connected on_nvidia=() renders= on_amd=
     if [[ $card != any && -n $nv_name && ${nv_name,,} == *"${card,,}"* ]]; then renders=1; fi
     for d in "$proot"/sys/class/drm/card*; do
         name=${d##*/}
@@ -223,12 +299,24 @@ cards_and_outputs() {
             connected+=("$o")
         done
         if [[ $vendor == 0x10de ]]; then on_nvidia+=("${connected[@]}"); fi
+        if [[ -n $amd_picked && $vendor == "$amd_vendor" ]]; then on_amd+="${on_amd:+ }${connected[*]}"; fi
         [[ -z $check ]] || say "drm $name: $maker, driver $driver, connected outputs: ${connected[*]:-none}"
     done
     if ((card_count == 0)); then
         outcome note "cards: none under $proot/sys/class/drm" "not judged: which card renders and where the screen is cannot be read here"
+    elif [[ -n $amd && $card_asked == auto ]] && ((amd_n == 0)); then
+        outcome warn "render card: no AMD or Intel card is listed, $card_count makers' cards" "--amd is for an AMD or Intel card and none is listed here: which card renders is left to Vulkan (--card <name> says)"
     elif ((card_count <= 1)); then
         outcome ok "render card: the only maker's card here" "there is no choice to make${nv_name:+: $nv_name}"
+    elif [[ -n $amd_picked ]]; then
+        outcome ok "render card: $card" "taken because --amd is for a card without NVIDIA's features and this is the only AMD or Intel card, beside another maker's; VKD3D_FILTER_DEVICE_NAME and DXVK_FILTER_DEVICE_NAME are set to the maker's name, as /sys holds no card names (--card <name> names another)"
+        if [[ -n $on_amd ]]; then
+            outcome ok "screen: $on_amd on the $card card" "a frame is shown by the card that drew it"
+        else
+            outcome warn "screen: none connected on the $card card" "no screen is connected on the card that renders: every frame crosses to the other card to be shown (a monitor on its own port avoids it)"
+        fi
+    elif [[ -n $amd && $card_asked == auto ]]; then
+        outcome warn "render card: not decided, $amd_n AMD and Intel cards" "which of them renders is left to Vulkan: --card <name> says"
     elif [[ -n $renders ]]; then
         outcome ok "render card: $card" "named by --card, or taken because it is an NVIDIA card beside another maker's; VKD3D_FILTER_DEVICE_NAME and DXVK_FILTER_DEVICE_NAME are set to its name"
         if ((${#on_nvidia[@]})); then
@@ -248,6 +336,7 @@ cards_and_outputs() {
 pc_checks() {
     local has_display= kernel_release swaps zram_kb disk_kb total_kb mem_total_mb d cache_free_kb want_kb
     [[ -z ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] || has_display=1
+    if [[ -n $amd ]]; then outcome note "mode: --amd" "this PC is judged as an AMD or Intel one: no NVIDIA card, driver or Reflex is looked at"; fi
     if [[ ! -d $prefix/pfx && -z $has_display ]]; then
         outcome refuse "display: none, and the prefix is not made" "no display, and no prefix yet: the first start of a prefix does not end without one"
     elif [[ -n $has_display ]]; then
@@ -317,7 +406,9 @@ pc_checks() {
         outcome warn "kernel: $kernel_release" "the kernel is older than 6.7: its tracking of written pages (PAGEMAP_SCAN), which the write watch uses, is not there"
     fi
     # Reflex goes through dxvk-nvapi and needs the driver's 615 (docs/linux-macos-plan.md, Phase 6)
-    if [[ -z $nv_driver ]]; then
+    if [[ -n $amd ]]; then
+        outcome note "NVIDIA driver: not looked at" "not judged: --amd has no DLSS and no Reflex, and nvidia-smi is not asked"
+    elif [[ -z $nv_driver ]]; then
         outcome note "NVIDIA driver: nvidia-smi gives none" "not judged: without an NVIDIA card and driver there is no Reflex and no DLSS"
     elif [[ ! $nv_driver =~ ^([0-9]+)\. ]]; then
         outcome warn "NVIDIA driver: $nv_driver" "the driver's version cannot be read: Reflex needs 615 or later"
@@ -328,7 +419,11 @@ pc_checks() {
     else
         outcome warn "NVIDIA driver: $nv_driver" "the NVIDIA driver is older than 615: Reflex does not work (--reflex off leaves it out)"
     fi
-    outcome note "card memory: ${nv_name:-no NVIDIA card}${nv_total:+, $nv_total MB, ${nv_used:-?} MB in use}" "not judged: what the title needs depends on the size it draws at"
+    if [[ -n $amd ]]; then
+        outcome note "card memory: not asked of nvidia-smi" "not judged: --amd asks it nothing, and an AMD or Intel card's memory is not read here"
+    else
+        outcome note "card memory: ${nv_name:-no NVIDIA card}${nv_total:+, $nv_total MB, ${nv_used:-?} MB in use}" "not judged: what the title needs depends on the size it draws at"
+    fi
     cards_and_outputs
     kernel_log=1
     if journalctl -k -n 1 -q >/dev/null 2>&1; then
@@ -336,6 +431,9 @@ pc_checks() {
     else
         kernel_log=
         outcome warn "kernel's log: cannot be read" "the kernel's log cannot be read: an Xid or an out-of-memory kill will not be seen"
+    fi
+    if [[ -n $amd ]]; then
+        outcome note "stop signs: NVIDIA's and out-of-memory kills" "--amd: the kernel's log is read for NVIDIA's signs (Xid, failed mappings) and for out-of-memory kills; an AMD or Intel card's own faults are not looked for yet"
     fi
     if [[ -n $close_on_fault && -z $kernel_log ]]; then
         outcome refuse "--close-on-fault: no kernel's log" "--close-on-fault needs the kernel's log, which cannot be read (the systemd-journal group may)"
@@ -479,6 +577,18 @@ if [[ $card != any ]]; then
     put VKD3D_FILTER_DEVICE_NAME "$card"
     put DXVK_FILTER_DEVICE_NAME "$card"
 fi
+[[ -z $amd_picked ]] || say "--amd: the card that renders is the $card one, the only AMD or Intel card beside another maker's (the filters are set to \"$card\"; --card <name> names another)"
+
+# AMD's FidelityFX files, where victory.exe looks for them (play.rs fidelityfx_dir): the first folder that
+# has the loader and the frame generation file, so the upscaler's file has to be in that one
+fidelityfx_folder() {
+    local d here_v
+    here_v=$(dirname "$victory")
+    for d in "$home_v/amd-fidelityfx" "$here_v/fidelityfx" "$here_v/amd-sdk/FidelityFX/bin" "$here_v"; do
+        if [[ -f $d/amd_fidelityfx_loader_dx12.dll && -f $d/amd_fidelityfx_framegeneration_dx12.dll ]]; then echo "$d"; return 0; fi
+    done
+    return 1
+}
 
 # ---- victory's own arguments, in PLAY.cmd's order ----
 args=(--res "$res" --dlss "$dlss" --fps "$fps")
@@ -495,7 +605,20 @@ if [[ $dlss != off ]]; then
 fi
 case $fg in
     none) args+=(--no-framegen-ready) ;;
-    ready) ;;
+    ready|off) ;;
+    # the PC upscaler's frame generation, 2x: only where AMD's three files are found in one folder (as the
+    # .bat's :ffxcheck has it), else this start has none and says so
+    fsr4)
+        ffx=
+        if [[ ${#sets[@]} -gt 0 && ${sets[*]} == *VICTORY_FIDELITYFX_DIR=* ]]; then
+            args+=(--fg-type fsr4 --framegen 2)
+        elif ! ffx=$(fidelityfx_folder); then
+            warn "AMD FSR 4 frame generation was asked for and AMD's loader and frame generation files are not found (in $home_v/amd-fidelityfx, or a fidelityfx folder beside victory.exe): this start has none (nothing here fetches them yet)"
+        elif [[ ! -f $ffx/amd_fidelityfx_upscaler_dx12.dll ]]; then
+            warn "AMD FSR 4 frame generation was asked for and amd_fidelityfx_upscaler_dx12.dll is missing from $ffx (it comes from AMD's own SDK): this start has none"
+        else
+            args+=(--fg-type fsr4 --framegen 2)
+        fi ;;
     *) args+=(--framegen "$fg") ;;
 esac
 [[ -z $width ]] || args+=(--set "VICTORY_DISPLAY_WIDE=${width}x1440")
@@ -517,6 +640,8 @@ esac
 [[ -z $rt ]] || args+=(--set VICTORY_RT_NATIVE=1)
 [[ -z $rt_hw ]] || args+=(--set "VICTORY_RT_HW=$rt_hw")
 args+=(--set VICTORY_PIPELINE_SAMPLER_TABLE=1)
+# the frame generation unlocker (an NVIDIA mod) stays off: an empty value goes over the row F1 may have saved
+[[ -z $amd ]] || args+=(--set VICTORY_MFG_UNLOCKER= --set VICTORY_FORCE_MFG_RTX40=)
 if [[ $speed != 3 ]]; then
     for s in \
         PIPELINE_WAIT_ONCE=1 PIPELINE_WAIT_BACKLOG=64 PIPELINE_SLOW_WORKERS=8 \
@@ -559,12 +684,68 @@ else
 fi
 if [[ $runner == umu ]]; then run=(umu-run); else run=("$proton/proton" run); fi
 
+# ---- F1's saved rows that are NVIDIA's (--amd) ----
+# LaunchAMD.bat's findstr takes these out of victory-settings.txt before a start, and this does the same to
+# the file victory.exe reads (the prefix's victory folder, %LOCALAPPDATA%\victory there): victory.exe puts
+# what F1 saved over the options, so a DLSS row saved on another card would turn DLSS back on over
+# --dlss off and ask for NVIDIA's files. The .bat's list is these six and the rows it takes over for
+# its own choices; those stay here (see the header). Where the file is read: the bytes go through here
+# once, in this process, and nothing is made where the file is not there.
+settings_file=$home_v/victory-settings.txt
+nvidia_rows=(VICTORY_MENU_DLSS VICTORY_DLSS_RR VICTORY_MENU_FRAMEGEN VICTORY_MENU_FG_TYPE VICTORY_REFLEX VICTORY_RT_HW)
+rows_gone=
+# is $1 a line of one of them? victory.exe reads a line as the name before its first = without blanks
+# (play.rs parse_menu) and findstr /i takes any case: a line either would take is one. Sets row_name.
+nvidia_row() {
+    local n
+    [[ $1 == *=* ]] || return 1
+    row_name=${1%%=*}
+    row_name=${row_name#"${row_name%%[![:space:]]*}"}
+    row_name=${row_name%"${row_name##*[![:space:]]}"}
+    for n in "${nvidia_rows[@]}"; do
+        if [[ ${row_name^^} == "$n" ]]; then return 0; fi
+    done
+    return 1
+}
+# take_out_rows do|dry: the file without the lines of those rows, every other byte as it was (a last line
+# without its newline stays so). dry only says what would go. Names go to rows_gone, once each.
+take_out_rows() {
+    local f=$settings_file line nl out=/dev/null row_name names=() n found
+    [[ -f $f ]] || { [[ $1 != dry ]] || printf 'settings %s: not there, nothing is made\n' "$f"; return 0; }
+    # a line cannot hold a NUL byte here: a file that has one is not touched
+    tr -d '\0' < "$f" | cmp -s - "$f" || die "$f holds a NUL byte, which is no text F1 wrote: --amd leaves it alone and so does the start"
+    if [[ $1 != dry ]]; then out=$f.tmp; cp -p -- "$f" "$out" || die "cannot make $out beside $f"; fi
+    {
+        while :; do
+            nl=1
+            IFS= read -r line || { [[ -n $line ]] || break; nl=; }
+            if nvidia_row "$line"; then
+                found=
+                for n in "${names[@]}"; do [[ $n != "$row_name" ]] || found=1; done
+                [[ -n $found ]] || names+=("$row_name")
+                continue
+            fi
+            printf '%s' "$line"
+            [[ -z $nl ]] || printf '\n'
+        done < "$f"
+    } > "$out"
+    if ((${#names[@]} == 0)); then
+        [[ $1 == dry ]] || rm -f -- "$out"
+        [[ $1 != dry ]] || printf 'settings %s: has no row of NVIDIA'"'"'s features, left as it is\n' "$f"
+        return 0
+    fi
+    rows_gone=${names[*]}
+    if [[ $1 == dry ]]; then printf 'settings %s: would take out the rows %s\n' "$f" "$rows_gone"; return 0; fi
+    mv -f -- "$out" "$f" || die "cannot put $out in the place of $f"
+}
+
 if [[ -n $dry ]]; then
     for i in "${!env_names[@]}"; do printf 'env %s=%s\n' "${env_names[$i]}" "${env_values[$i]}"; done
     printf 'run %s\n' "${run[*]}"
     for a in "${program[@]}"; do printf 'arg %s\n' "$a"; done
     [[ -z $close_on_fault ]] || printf 'close on the first stop sign: asks once the window of a process that holds %s, new since the start\n' "${victory##*/}"
     [[ -z $minutes ]] || printf 'close after %s minutes: asks once the window of a process that holds %s, new since the start\n' "$minutes" "${victory##*/}"
+    [[ -z $amd || ${#tool[@]} -gt 0 ]] || take_out_rows dry
     exit 0
 fi
 
@@ -589,6 +770,11 @@ fi
 if [[ -n $rr_missing && ${#tool[@]} -eq 0 ]]; then
     warn "Ray Reconstruction's two files are not in the prefix: Super Resolution runs in its place"
 fi
+# (not for a tool: it starts nothing of the title's)
+if [[ -n $amd && ${#tool[@]} -eq 0 ]]; then
+    take_out_rows do
+    [[ -z $rows_gone ]] || say "--amd: took NVIDIA's rows out of what F1 saved ($settings_file): $rows_gone"
+fi
 if [[ -n $no_im ]]; then
     # several threads that open Wine's X11 input method at once corrupted the heap here (docs/linux-proton.md)
     "${run[@]}" reg.exe add 'HKCU\Software\Wine\X11 Driver' /v UseXIM /t REG_SZ /d N /f >/dev/null 2>&1 || true
@@ -608,7 +794,12 @@ masked() { local s=$1; s=${s//"$game_dir"/<the title\'s folder>}; s=${s//"$(winp
     echo "kernel $(uname -r)"
     echo "processor $(grep -m 1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ //'), $(nproc) threads"
     echo "memory $(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo) MB, $mem_mb MB free at the start"
-    echo "card ${nv_name:-no NVIDIA card}, ${nv_total:-?} MB, ${nv_used:-?} MB in use at the start, driver ${nv_driver:-?}"
+    if [[ -n $amd ]]; then
+        echo "card --amd: nvidia-smi is not asked, the card asked for is $card${amd_picked:+ (the only AMD or Intel card here)}"
+        echo "settings rows taken out: ${rows_gone:-none}"
+    else
+        echo "card ${nv_name:-no NVIDIA card}, ${nv_total:-?} MB, ${nv_used:-?} MB in use at the start, driver ${nv_driver:-?}"
+    fi
     if command -v vulkaninfo >/dev/null; then
         timeout 15 vulkaninfo --summary 2>/dev/null | grep -E '^\s*(deviceName|driverInfo)\s' | sed 's/^\s*/vulkan /' || true
     fi

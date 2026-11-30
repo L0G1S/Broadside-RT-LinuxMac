@@ -22,6 +22,7 @@ import unittest
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "scripts" / "play-proton.sh"
 PLAY = (REPO / "PLAY.cmd").read_text(encoding="ascii").replace("\r", "")
+BAT = (REPO / "LaunchAMD.bat").read_text(encoding="ascii").replace("\r", "")
 
 # What the Linux launcher passes and PLAY.cmd does not (or only in another way).
 LINUX_ONLY = {"VICTORY_DXC_HLSL_2018", "VICTORY_DXC", "VICTORY_VRAM_BUDGET_MB"}
@@ -147,6 +148,55 @@ def speeds():
         if mode:
             out[number][2] = mode[1]
     return out
+
+
+def bat_fast_list():
+    body = BAT[BAT.index("\n:fast\n"):]
+    body = body[: body.index("exit /b 0")]
+    return re.findall(r"--set (VICTORY_[A-Z0-9_]+=[^\s\"]+)", body)
+
+
+# LaunchAMD.bat's defaults, the words each of its screens gives a choice, and what the script is asked for the same
+# answer: (the .bat's name, a value of it, the options that give it here)
+BAT_DEFAULTS = {"C_CONSOLE": "x", "C_RES": "1440", "C_WIDE": "", "C_FG": "off", "C_HDR": "0", "C_HDRW": "203", "C_FPS": "1000",
+                "C_FAST": "1", "C_RT": "0", "C_UI": "band", "C_WIN": "full"}
+
+
+def bat_args(answers, files_found=True):
+    """The arguments LaunchAMD.bat gives victory.exe for answers (a dict over BAT_DEFAULTS), by running the
+    lines of its "build the command" part: each is `set "ARGS=..."` or `call :fast`, behind `if` clauses that
+    compare a choice with a word. A line of the part that is none of these and not one of the few known to
+    change no argument fails the test: the part changed shape, and this has to be read again."""
+    c = {**BAT_DEFAULTS, **answers}
+    part = BAT[BAT.index("rem ---- build the command ----"): BAT.index("rem The F1 menu's choices")]
+    ffx_note = c["C_FG"] == "fsr4" and c["C_CONSOLE"] == "x" and not files_found
+    ignored = ('set "FFX_NOTE="', 'if "%C_FG%"=="fsr4" if "%C_CONSOLE%"=="x" call :ffxcheck', 'set "A=%C_HDRW%"', "call :hdrnits")
+    line_form = re.compile(r'((?:if (?:not )?(?:"%C_[A-Z]+%"=="[^"]*"|defined FFX_NOTE) )*)(set "ARGS=(?:!ARGS! )?(.*)"|call :fast)$')
+    args = ""
+    for line in part.splitlines():
+        line = line.strip()
+        if not line or line.startswith("rem ") or line in ignored:
+            continue
+        m = line_form.match(line)
+        assert m, f"LaunchAMD.bat has a line in its argument part this test does not read: {line}"
+        holds = True
+        for negated, name, word, defined in re.findall(r'if (not )?(?:"%(C_[A-Z]+)%"=="([^"]*)"|(defined FFX_NOTE))', m[1]):
+            holds &= ((c[name] == word) if name else ffx_note) != bool(negated)
+        if holds:
+            if m[2] == "call :fast":
+                args += "".join(f" --set {v}" for v in bat_fast_list())
+            else:
+                text = re.sub(r"%(C_[A-Z]+)%", lambda k: c[k[1]], m[3])
+                args = args + " " + text if "!ARGS!" in line else text
+    return args.split()
+
+
+def bat_findstr_rows():
+    """The names the .bat's findstr takes out of the settings file, and which of them its :fromf1 takes over."""
+    line = next(l for l in BAT.splitlines() if "findstr.exe" in l and "/v /b /i" in l)
+    taken_out = [n for n in re.findall(r'/c:"([A-Z0-9_]+)="', line)]
+    over = set(re.findall(r'if /i "!F_K!"=="(VICTORY_[A-Z0-9_]+)"', BAT[BAT.index(":fromf1_one"):]))
+    return taken_out, over
 
 
 class PlayProton(unittest.TestCase):
@@ -791,6 +841,386 @@ class PlayProton(unittest.TestCase):
         self.assertIn("Intel, driver i915, connected outputs: LVDS-1 (the PC's own panel)", self.said(r, "drm card2"))
         self.assertIn("screen: DP-1 HDMI-A-1 on the NVIDIA card", r.stdout)
         self.assertIn("3 makers' cards", self.check("--card", "any").stdout)
+
+    # ---- --amd, against LaunchAMD.bat ----
+
+    NVIDIA_ROWS = ["VICTORY_MENU_DLSS", "VICTORY_DLSS_RR", "VICTORY_MENU_FRAMEGEN", "VICTORY_MENU_FG_TYPE", "VICTORY_REFLEX", "VICTORY_RT_HW"]
+
+    def amd_dry(self, *options, **more):
+        """What a start with --amd runs: the arguments after the program, the title's path and `play`, without
+        what only Linux passes (as the tests of PLAY.cmd leave out the same)."""
+        args, env, sets = self.dry("--amd", *options, dlss=None, **more)
+        rest = args[3:]
+        out = []
+        i = 0
+        while i < len(rest):
+            if rest[i] == "--set" and rest[i + 1].split("=")[0] in LINUX_ONLY:
+                i += 2
+                continue
+            out.append(rest[i])
+            i += 1
+        return out, env
+
+    def victory_folder(self):
+        folder = self.prefix / "pfx/drive_c/users/steamuser/AppData/Local/victory"
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    def test_launch_amd_bat_is_still_read_as_it_is_written(self):
+        self.assertEqual(bat_fast_list(), fast_list(), "the same fast set as PLAY.cmd's: none of it is NVIDIA specific")
+        taken_out, over = bat_findstr_rows()
+        self.assertEqual(set(taken_out) - over, {"VICTORY_DISPLAY_WIDE", *self.NVIDIA_ROWS})
+        self.assertEqual(len(taken_out), len(set(taken_out)))
+        self.assertEqual(over, {"VICTORY_MENU_RES", "VICTORY_MENU_FPS", "VICTORY_MENU_CONSOLE", "VICTORY_HDR", "VICTORY_HDR_WHITE",
+                                "VICTORY_RT_NATIVE", "VICTORY_UI_LETTERBOX", "VICTORY_FULLSCREEN"})
+        defaults = dict(re.findall(r'^set "(C_[A-Z]+)=([^"]*)"$', BAT[: BAT.index('if exist "%LAST%"')], re.M))
+        self.assertEqual({k: defaults[k] for k in BAT_DEFAULTS}, BAT_DEFAULTS)
+        self.assertEqual(bat_args({})[:6], ["--res", "1440", "--dlss", "off", "--fps", "1000"])
+        # its speed screen: 1 fast, 2 plain, 3 fast with the title's ray tracing emulated; no mode of the RTX cores
+        screen = BAT[BAT.index("8/8  Speed settings"):]
+        screen = screen[: screen.index(":go")]
+        self.assertEqual(re.findall(r'^if "%A%"=="(\d)" set "(C_[A-Z]+=\d)"$', screen, re.M), [("2", "C_FAST=0"), ("3", "C_RT=1")])
+        self.assertNotIn("C_RTHW", BAT)
+        # the frame generation screen: off or FSR 4
+        self.assertEqual(re.findall(r'^if "%A%"=="(\d)" set "C_FG=(\w+)"$', BAT, re.M), [("2", "fsr4")])
+        for word in ("ray-reconstruction", "--framegen-ready", "VICTORY_REFLEX", "VICTORY_RT_HW"):
+            self.assertFalse([l for l in BAT.splitlines() if word in l and not l.lstrip().startswith("rem") and "findstr" not in l], word)
+
+    # the answers of the .bat's screens, and the options the script is given for the same ones
+    AMD_ANSWERS = [
+        ({}, []),
+        ({"C_RES": "4k"}, ["--res", "4k"]),
+        ({"C_RES": "1080to1440", "C_FPS": "60"}, ["--res", "1080to1440", "--fps", "60"]),
+        ({"C_RES": "ultrawide", "C_UI": "stretch", "C_WIN": "window"}, ["--res", "ultrawide", "--ui", "stretch", "--window"]),
+        ({"C_WIDE": "3840x1440"}, ["--width", "3840"]),
+        ({"C_HDR": "1"}, ["--hdr"]),
+        ({"C_HDR": "1", "C_HDRW": "400", "C_FPS": "144"}, ["--hdr", "--hdr-white", "400", "--fps", "144"]),
+        ({"C_CONSOLE": "s"}, ["--series-s"]),
+        ({"C_CONSOLE": "s", "C_HDR": "1", "C_RT": "1"}, ["--series-s", "--hdr", "--speed", "4"]),
+        ({"C_FAST": "0"}, ["--speed", "3"]),
+        ({"C_RT": "1"}, ["--speed", "4"]),
+        ({"C_FG": "off"}, ["--fg", "off"]),
+    ]
+
+    def test_amd_passes_what_the_bat_passes_for_the_same_answers(self):
+        for answers, options in self.AMD_ANSWERS:
+            got, env = self.amd_dry(*options)
+            self.assertEqual(got, bat_args(answers), f"{answers} {options}")
+
+    def test_fsr_4_frame_generation_is_passed_where_the_bat_passes_it_and_not_where_it_does_not(self):
+        folder = self.victory_folder() / "amd-fidelityfx"
+        for answers, options in (({"C_FG": "fsr4"}, ["--fg", "fsr4"]),
+                                 ({"C_FG": "fsr4", "C_HDR": "1", "C_RT": "1", "C_RES": "4k"}, ["--fg", "fsr4", "--hdr", "--speed", "4", "--res", "4k"])):
+            # no file: the start has none, and says so
+            r = self.run_it("--amd", *options, dry=True, dlss=None)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            got = [v for k, v in (l.split(" ", 1) for l in r.stdout.splitlines()) if k == "arg"][3:]
+            self.assertEqual(self.without_linux_only(got), bat_args(answers, files_found=False))
+            self.assertNotIn("--fg-type", got)
+            self.assertIn("loader and frame generation files are not found", r.stderr)
+            # the loader and the generator, not the upscaler: the same
+            folder.mkdir(parents=True, exist_ok=True)
+            for name in ("amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"):
+                (folder / name).write_text("placeholder")
+            r = self.run_it("--amd", *options, dry=True, dlss=None)
+            got = self.without_linux_only([v for k, v in (l.split(" ", 1) for l in r.stdout.splitlines()) if k == "arg"][3:])
+            self.assertEqual(got, bat_args(answers, files_found=False))
+            self.assertIn("amd_fidelityfx_upscaler_dx12.dll is missing", r.stderr)
+            # all three
+            (folder / "amd_fidelityfx_upscaler_dx12.dll").write_text("placeholder")
+            r = self.run_it("--amd", *options, dry=True, dlss=None)
+            got = self.without_linux_only([v for k, v in (l.split(" ", 1) for l in r.stdout.splitlines()) if k == "arg"][3:])
+            self.assertEqual(got, bat_args(answers, files_found=True))
+            self.assertIn("--fg-type", got)
+            self.assertEqual(got[got.index("--fg-type"):got.index("--fg-type") + 4], ["--fg-type", "fsr4", "--framegen", "2"])
+            self.assertEqual(r.stderr.count("warning"), 0, r.stderr)
+            for name in folder.iterdir():
+                name.unlink()
+
+    def without_linux_only(self, rest):
+        out, i = [], 0
+        while i < len(rest):
+            if rest[i] == "--set" and rest[i + 1].split("=")[0] in LINUX_ONLY:
+                i += 2
+                continue
+            out.append(rest[i])
+            i += 1
+        return out
+
+    def test_fsr_4_files_are_looked_for_where_victory_exe_looks(self):
+        files = ("amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll", "amd_fidelityfx_upscaler_dx12.dll")
+        for place in (self.victory.parent / "fidelityfx", self.victory.parent / "amd-sdk/FidelityFX/bin", self.victory.parent):
+            place.mkdir(parents=True, exist_ok=True)
+            for name in files:
+                (place / name).write_text("placeholder")
+            r = self.run_it("--amd", "--fg", "fsr4", dry=True, dlss=None)
+            self.assertIn("--fg-type", r.stdout, place)
+            self.assertEqual(r.stderr, "", place)
+            for name in files:
+                (place / name).unlink()
+        # a folder that holds the upscaler and not the other two is none
+        (self.victory.parent / files[2]).write_text("placeholder")
+        self.assertNotIn("--fg-type", self.run_it("--amd", "--fg", "fsr4", dry=True, dlss=None).stdout)
+        # a --set of the folder's own is passed on and not looked into (victory.exe looks, and says)
+        r = self.run_it("--amd", "--fg", "fsr4", "--set", "VICTORY_FIDELITYFX_DIR=Z:\\somewhere", dry=True, dlss=None)
+        self.assertIn("--fg-type", r.stdout)
+        self.assertEqual(r.stderr, "")
+
+    def test_a_start_with_amd_differs_from_one_without_it_by_reflex_and_the_unlockers_two_empty_rows_only(self):
+        """With DLSS off, which is what --amd always does, the rest of a start is as it was."""
+        without = self.without_linux_only(self.dry(dlss="off")[0][3:])
+        amd = self.amd_dry()[0]
+        pairs = lambda a: [(a[i], a[i + 1]) for i in range(len(a)) if a[i] == "--set"]
+        self.assertEqual(without[:6], amd[:6])
+        self.assertEqual([p for p in pairs(amd) if p[1] not in ("VICTORY_MFG_UNLOCKER=", "VICTORY_FORCE_MFG_RTX40=")],
+                         [p for p in pairs(without) if p[1] != "VICTORY_REFLEX=boost"])
+
+    # ---- the saved rows ----
+
+    # what F1 saved, as a person's file can look: its rows, other rows, a comment, a row with blanks and lower
+    # case that victory.exe reads (or ignores) and the .bat's findstr takes (or not), two lines that only begin
+    # with a name of the list, a line of CRLF and one with no equals sign, and no newline after the last
+    SETTINGS = (b"# kept by F1, and by hand\n"
+                b"VICTORY_MENU_DLSS=quality\n"
+                b"VICTORY_MENU_RES=4k\n"
+                b"VICTORY_HDR=1\n"
+                b"VICTORY_DLSS_RR=0\n"
+                b"VICTORY_SHADOW_LIFT=3\r\n"
+                b"  victory_reflex = boost\n"
+                b"VICTORY_MENU_FRAMEGEN=3\n"
+                b"VICTORY_MENU_DLSS_X=1\n"
+                b"VICTORY_REFLEXX=1\n"
+                b"VICTORY_MENU_FG_TYPE=fsr\n"
+                b"just a line\n"
+                b"VICTORY_RT_HW=bound\r\n"
+                b"VICTORY_MFG_UNLOCKER=1\n"
+                b"VICTORY_MENU_FPS=60\n"
+                b"VICTORY_REFLEX=on")
+    SETTINGS_KEPT = (b"# kept by F1, and by hand\n"
+                     b"VICTORY_MENU_RES=4k\n"
+                     b"VICTORY_HDR=1\n"
+                     b"VICTORY_SHADOW_LIFT=3\r\n"
+                     b"VICTORY_MENU_DLSS_X=1\n"
+                     b"VICTORY_REFLEXX=1\n"
+                     b"just a line\n"
+                     b"VICTORY_MFG_UNLOCKER=1\n"
+                     b"VICTORY_MENU_FPS=60\n")
+
+    def settings_file(self, content=None):
+        f = self.victory_folder() / "victory-settings.txt"
+        if content is not None:
+            f.write_bytes(content)
+        return f
+
+    def test_amd_takes_the_nvidia_rows_out_of_the_file_the_layer_reads_and_nothing_else(self):
+        f = self.settings_file(self.SETTINGS)
+        r = self.run_it("--amd", dlss=None)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(f.read_bytes(), self.SETTINGS_KEPT)
+        self.assertIn("took NVIDIA's rows out of what F1 saved", r.stdout)
+        for name in self.NVIDIA_ROWS:
+            self.assertIn(name, r.stdout)
+        self.assertEqual(sorted(p.name for p in f.parent.iterdir() if p.name != "logs"), ["victory-settings.txt"], "no temporary file is left")
+        self.assertIn("settings rows taken out: " + " ".join(["VICTORY_MENU_DLSS", "VICTORY_DLSS_RR", "victory_reflex", "VICTORY_MENU_FRAMEGEN",
+                                                                "VICTORY_MENU_FG_TYPE", "VICTORY_RT_HW", "VICTORY_REFLEX"]),
+                      next(self.logs().glob("run-record-*.txt")).read_text())
+
+    def test_the_rows_that_go_are_the_bats_and_a_python_reading_of_the_file_agrees(self):
+        taken_out, over = bat_findstr_rows()
+        nvidia = set(taken_out) - over - {"VICTORY_DISPLAY_WIDE"}
+        expected = b"".join(l for l in self.SETTINGS.splitlines(keepends=True)
+                            if not (b"=" in l and l.split(b"=")[0].strip().upper().decode() in nvidia))
+        self.assertEqual(expected.rstrip(b"\n") + b"\n", self.SETTINGS_KEPT.rstrip(b"\n") + b"\n")
+        self.assertEqual(nvidia, set(self.NVIDIA_ROWS))
+
+    def test_the_rows_the_bat_takes_over_for_its_own_choices_stay_where_they_are(self):
+        rows = b"".join(f"{n}=1\n".encode() for n in sorted(bat_findstr_rows()[1] | {"VICTORY_DISPLAY_WIDE"}))
+        f = self.settings_file(rows)
+        self.assertEqual(self.run_it("--amd", dlss=None).returncode, 0)
+        self.assertEqual(f.read_bytes(), rows, "F1's saved rows go over the options here, as without --amd")
+
+    def test_a_last_row_without_a_newline_goes_and_the_line_before_it_keeps_its_own(self):
+        f = self.settings_file(b"VICTORY_HDR=1\nVICTORY_REFLEX=on")
+        self.run_it("--amd", dlss=None)
+        self.assertEqual(f.read_bytes(), b"VICTORY_HDR=1\n")
+        f.write_bytes(b"VICTORY_REFLEX=on\n")
+        self.run_it("--amd", dlss=None)
+        self.assertEqual(f.read_bytes(), b"")
+        f.write_bytes(b"VICTORY_REFLEX=on\nVICTORY_HDR=1")
+        self.run_it("--amd", dlss=None)
+        self.assertEqual(f.read_bytes(), b"VICTORY_HDR=1", "a kept last line has no newline added")
+        f.write_bytes(b"VICTORY_HDR=1")
+        os.utime(f, ns=(1_000_000_000, 1_000_000_000))
+        self.run_it("--amd", dlss=None)
+        self.assertEqual((f.read_bytes(), f.stat().st_mtime_ns), (b"VICTORY_HDR=1", 1_000_000_000), "a file with no row of theirs is not written")
+
+    def test_a_file_that_is_not_there_is_not_made(self):
+        r = self.run_it("--amd", dlss=None)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((self.victory_folder() / "victory-settings.txt").exists())
+        self.assertFalse(list(self.victory_folder().glob("*.tmp")))
+        self.assertNotIn("took NVIDIA's rows out", r.stdout)
+
+    def test_a_dry_run_says_what_would_go_and_changes_nothing(self):
+        r = self.run_it("--amd", dry=True, dlss=None)
+        self.assertIn("victory-settings.txt: not there, nothing is made", r.stdout)
+        self.assertFalse(self.victory_folder().joinpath("victory-settings.txt").exists())
+        f = self.settings_file(self.SETTINGS)
+        os.utime(f, ns=(1_000_000_000, 1_000_000_000))
+        before = sorted((p.relative_to(self.tmp.name), p.lstat().st_mtime_ns) for p in Path(self.tmp.name).rglob("*") if self.fake not in p.parents)
+        r = self.run_it("--amd", dry=True, dlss=None)
+        after = sorted((p.relative_to(self.tmp.name), p.lstat().st_mtime_ns) for p in Path(self.tmp.name).rglob("*") if self.fake not in p.parents)
+        self.assertEqual((f.read_bytes(), after), (self.SETTINGS, before))
+        self.assertIn("would take out the rows VICTORY_MENU_DLSS VICTORY_DLSS_RR victory_reflex VICTORY_MENU_FRAMEGEN VICTORY_MENU_FG_TYPE "
+                      "VICTORY_RT_HW VICTORY_REFLEX", r.stdout)
+        f.write_bytes(b"VICTORY_HDR=1\n")
+        self.assertIn("has no row of NVIDIA's features, left as it is", self.run_it("--amd", dry=True, dlss=None).stdout)
+
+    def test_without_amd_the_file_is_left_as_it_is_and_a_tool_does_not_touch_it(self):
+        f = self.settings_file(self.SETTINGS)
+        self.assertEqual(self.run_it().returncode, 0)
+        self.assertEqual(f.read_bytes(), self.SETTINGS)
+        r = subprocess.run(self.command("--amd", "--tool", "config", dry=False, dlss=None), env=self.environment(), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(f.read_bytes(), self.SETTINGS)
+        self.assertEqual(self.run_it("--amd", "--precompile", dlss=None).returncode, 0)
+        self.assertEqual(f.read_bytes(), self.SETTINGS_KEPT, "a precompile reads the same file: PLAY.cmd takes the rows out before it too")
+
+    def test_a_file_with_a_nul_byte_is_refused_and_left_alone(self):
+        f = self.settings_file(b"VICTORY_REFLEX=on\n\0VICTORY_HDR=1\n")
+        r = self.run_it("--amd", dlss=None)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("holds a NUL byte", r.stderr)
+        self.assertEqual(f.read_bytes(), b"VICTORY_REFLEX=on\n\0VICTORY_HDR=1\n")
+        self.assertFalse((self.fake / "args").exists())
+
+    # ---- the card ----
+
+    def nvidia_spy(self, driver="550.54.14"):
+        """An nvidia-smi that notes it was asked, and answers with a driver older than Reflex's."""
+        self.tool("nvidia-smi", f'#!/usr/bin/env bash\necho "$*" >> "$FAKE/nvidia-smi-calls"\ncase $1 in *=name) echo "A Card";; '
+                  f'*=memory.total) echo 8151;; *=memory.used) echo 194;; *) echo {driver};; esac\n')
+
+    def test_the_laptop_with_both_renders_on_the_amd_card_and_nvidia_is_not_asked(self):
+        self.nvidia_spy()
+        r = self.check("--amd")
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stdout)
+        self.assertIn("render card: AMD: taken because --amd is for a card without NVIDIA's features and this is the only AMD or Intel card",
+                      self.said(r, "render card"))
+        self.assertIn("screen: eDP-1 (the PC's own panel) on the AMD card: a frame is shown by the card that drew it", r.stdout)
+        self.assertIn("this PC is judged as an AMD or Intel one", self.said(r, "mode"))
+        self.assertIn("not looked at", self.said(r, "NVIDIA driver"))
+        self.assertNotIn("A Card", r.stdout)
+        self.assertTrue(r.stdout.rstrip().endswith("0 would refuse a start, 0 would warn"), r.stdout)
+        _, env = self.amd_dry()
+        self.assertEqual((env["VKD3D_FILTER_DEVICE_NAME"], env["DXVK_FILTER_DEVICE_NAME"]), ("AMD", "AMD"))
+        r = self.run_it("--amd", dry=True, dlss=None)
+        self.assertIn("--amd: the card that renders is the AMD one", r.stdout)
+        r = self.run_it("--amd", dlss=None)
+        self.assertEqual((r.returncode, r.stderr), (0, ""), "the driver is older than 615 and no word of it, no DLSS file asked for")
+        self.assertIn("--amd: the card that renders is the AMD one", r.stdout)
+        self.assertEqual(self.calls("nvidia-smi-calls"), [], "nvidia-smi is never run")
+        self.assertIn("card --amd: nvidia-smi is not asked, the card asked for is AMD", next(self.logs().glob("run-record-*.txt")).read_text())
+        # the same laptop without --amd: NVIDIA's, as before
+        self.assertEqual(self.dry()[1]["VKD3D_FILTER_DEVICE_NAME"], "A Card")
+
+    def test_a_pc_with_one_amd_card_and_no_nvidia_one_has_nothing_to_choose_and_nothing_to_warn_of(self):
+        self.no_nvidia()
+        self.drm({"card0": (self.AMD, "amdgpu", {"DP-1": "connected"})})
+        r = self.check("--amd")
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stdout)
+        self.assertIn("render card: the only maker's card here: there is no choice to make", r.stdout)
+        self.assertIn("not looked at", self.said(r, "NVIDIA driver"))
+        self.assertTrue(r.stdout.rstrip().endswith("0 would refuse a start, 0 would warn"), r.stdout)
+        r = self.run_it("--amd", dlss=None)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual(r.stdout.count("play-proton: --amd"), 0)
+        self.assertNotIn("VKD3D_FILTER_DEVICE_NAME", self.amd_dry()[1])
+        self.assertNotIn("--ray-reconstruction", (self.fake / "args").read_text())
+
+    def test_a_pc_with_an_intel_card_and_an_nvidia_one_renders_on_the_intel_one(self):
+        self.nvidia_spy()
+        self.drm({"card0": (self.NVIDIA, "nvidia", {"DP-1": "disconnected"}), "card1": ("0x8086", "xe", {"DP-2": "connected"})})
+        r = self.check("--amd")
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stdout)
+        self.assertIn("render card: Intel: taken because", r.stdout)
+        self.assertIn("screen: DP-2 on the Intel card", r.stdout)
+        self.assertEqual(self.amd_dry()[1]["VKD3D_FILTER_DEVICE_NAME"], "Intel")
+        self.assertEqual(self.calls("nvidia-smi-calls"), [])
+        self.drm({"card0": ("0x8086", "xe", {"DP-2": "connected"})})
+        r = self.check("--amd")
+        self.assertIn("render card: the only maker's card here", r.stdout)
+        self.assertEqual(r.returncode, 0)
+
+    def test_the_screen_on_the_other_card_is_a_warning_with_amd_too(self):
+        self.drm({"card0": (self.NVIDIA, "nvidia", {"HDMI-A-1": "connected"}), "card1": (self.AMD, "amdgpu", {"eDP-1": "disconnected"})})
+        r = self.check("--amd")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("screen: none connected on the AMD card: would warn: no screen is connected on the card that renders", r.stdout)
+        self.assertIn("warning: no screen is connected on the card that renders", self.run_it("--amd", dlss=None).stderr)
+
+    def test_more_than_one_amd_or_intel_card_is_not_decided_and_a_card_asked_for_is_used(self):
+        for cards in ({"card0": (self.AMD, "amdgpu", {"eDP-1": "connected"}), "card1": (self.AMD, "amdgpu", {"DP-1": "connected"}),
+                       "card2": (self.NVIDIA, "nvidia", {})},
+                      {"card0": (self.AMD, "amdgpu", {"DP-1": "connected"}), "card1": ("0x8086", "i915", {"eDP-1": "connected"})}):
+            self.drm(cards)
+            r = self.check("--amd")
+            self.assertEqual(r.returncode, 0)
+            self.assertIn("render card: not decided, 2 AMD and Intel cards: would warn: which of them renders is left to Vulkan: --card <name> says",
+                          r.stdout)
+            self.assertIn("warning: which of them renders is left to Vulkan", self.run_it("--amd", dlss=None).stderr)
+            self.assertNotIn("VKD3D_FILTER_DEVICE_NAME", self.amd_dry()[1])
+            self.assertEqual(self.amd_dry("--card", "Radeon 880M")[1]["VKD3D_FILTER_DEVICE_NAME"], "Radeon 880M")
+            self.assertEqual(self.run_it("--amd", "--card", "Radeon 880M", dlss=None).stderr, "")
+        self.assertIn("render card: --card any, 2 makers' cards: whichever Vulkan lists first renders, as asked", self.check("--amd", "--card", "any").stdout)
+
+    def test_an_nvidia_only_pc_with_amd_is_warned_and_one_without_a_list_is_not_judged(self):
+        self.drm({"card0": (self.NVIDIA, "nvidia", {"DP-1": "connected"})})
+        r = self.check("--amd")
+        self.assertIn("render card: no AMD or Intel card is listed, 1 makers' cards: would warn: --amd is for an AMD or Intel card", r.stdout)
+        self.assertEqual(r.returncode, 0)
+        self.drm({"card0": (self.NVIDIA, "nvidia", {}), "card1": (self.AMD, "amdgpu", {})})
+        self.drm({})
+        r = self.check("--amd")
+        self.assertIn("cards: none under", r.stdout)
+        self.assertEqual(r.returncode, 0)
+
+    def test_check_with_amd_notes_the_stop_signs_it_cannot_see_and_without_it_says_nothing_of_it(self):
+        self.assertIn("an AMD or Intel card's own faults are not looked for yet", self.check("--amd").stdout)
+        self.assertNotIn("mode:", self.check().stdout)
+        self.assertNotIn("stop signs:", self.check().stdout)
+
+    # ---- what --amd refuses ----
+
+    def test_what_asks_for_nvidia_is_refused_with_amd_and_says_why(self):
+        for options, words in ((("--dlss", "quality"), "--amd has no DLSS"), (("--dlss", "dlaa"), "--amd has no DLSS"),
+                               (("--fg", "ready"), "--amd has no NVIDIA frame generation"), (("--fg", "none"), "--amd has no NVIDIA frame generation"),
+                               (("--fg", "2"), "--amd has no NVIDIA frame generation"), (("--fg", "6"), "--amd has no NVIDIA frame generation"),
+                               (("--reflex", "boost"), "--amd has no Reflex"), (("--reflex", "on"), "--amd has no Reflex"),
+                               (("--speed", "2"), "--amd has no ray tracing on the RTX cores"), (("--speed", "5"), "--amd has no ray tracing"),
+                               (("--speed", "6"), "--amd has no ray tracing"), (("--speed", "7"), "--amd has no ray tracing"),
+                               (("--speed", "8"), "--amd has no ray tracing"),
+                               (("--fetch",), "--fetch gets NVIDIA's DLSS files, which --amd never asks for"),
+                               (("--fg", "fsr4", "--series-s"), "for the Series X profile"),
+                               (("--fg", "7"), "--fg is one of: ready none 2 3 4 5 6 off fsr4")):
+            for dry in (True, False):
+                r = self.run_it("--amd", *options, dry=dry, dlss=None)
+                self.assertEqual(r.returncode, 2, f"{options} {dry}: {r.stdout}{r.stderr}")
+                self.assertIn(words, r.stderr)
+                self.assertFalse((self.fake / "args").exists(), options)
+            self.assertEqual(self.check("--amd", *options).returncode, 2, f"{options}: refused in --check too")
+        self.assertFalse(self.prefix.exists())
+
+    def test_what_asks_for_what_amd_does_is_not_refused_and_fsr_4_is_for_it_alone(self):
+        for options in (("--dlss", "off"), ("--reflex", "off"), ("--no-rr",), ("--fg", "off"), ("--speed", "1"), ("--speed", "3"), ("--speed", "4"),
+                        ("--fg", "fsr4")):
+            r = self.run_it("--amd", *options, dry=True, dlss=None)
+            self.assertEqual(r.returncode, 0, f"{options}: {r.stderr}")
+        for fg in ("fsr4", "off"):
+            r = self.run_it("--fg", fg, dry=True)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn(f"--fg {fg} is the AMD and Intel mode's: it goes with --amd", r.stderr)
+        self.assertEqual(self.amd_dry("--dlss", "off", "--reflex", "off", "--no-rr", "--fg", "off")[0], self.amd_dry()[0])
 
     # ---- the stop signs, said while the run goes, and the window asked to close ----
 
