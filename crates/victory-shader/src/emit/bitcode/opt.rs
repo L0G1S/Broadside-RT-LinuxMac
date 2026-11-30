@@ -6686,7 +6686,15 @@ mod tests {
 
             // Unconditional WARP execution (wave-width-neutral SM 6.6 `write -> read -> read -> overwrite -> read`,
             // 5 -> 4 barriers) so even Windows 10 WARP without `WaveSize(32)` executes every lane & dword.
-            let warp = Host::new(true).expect("Microsoft D3D12 WARP adapter required");
+            let warp = match Host::new(true) {
+                Ok(warp) => warp,
+                // No device of either kind: nothing above ran either.
+                Err(e) if hw.is_none() => {
+                    eprintln!("no SM 6.6 warp device; skipped ({e})");
+                    return;
+                }
+                Err(e) => panic!("Microsoft D3D12 WARP adapter required: {e:?}"),
+            };
             let build_warp_rar_cs = |passes: u32| -> (HostShader, usize) {
                 let (dxil, barriers_left): (Vec<u8>, usize) = with_shader_opt(passes, || {
                     let mut s = Shader::new(false);
