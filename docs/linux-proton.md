@@ -510,3 +510,65 @@ A diagnostic `/proc/PID/syscall` read was denied and produced audit messages;
 it has been removed from the local observer. Scheduled screenshots missed
 the scene the user saw. Controllable gameplay, sustained FPS, long-run
 stability and a matched performance improvement remain unverified.
+
+## Runs on an 8 GB laptop (2026-11-29 and 30)
+
+Four starts of the title, each from a new prefix with its shaders translated
+ahead (`victory precompile --shaders-only`), each up to ten minutes and ended
+from its own window, never by force. Series S profile, DLSS and frame generation
+off, in a window, on a monitor at the NVIDIA card's port. The dump's file names,
+sizes and times were the same after each.
+
+| | |
+|---|---|
+| System | Nobara 44, kernel 7.3.4, Ryzen AI 9 365, 32 GB |
+| Card and driver | GeForce RTX 5070 Laptop (8 GB), NVIDIA 620.70.06 |
+| Build | commit `50654c6`, cross-compiled on Linux with `cargo-xwin` 0.24.2 |
+| Proton | Proton Experimental 11.0-20261123b (vkd3d-proton `30b0eb9bc`), `umu-launcher` 1.4.4 |
+| Set in all four | `VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains`, `VKD3D_CONFIG=no_descriptor_heap`, NVIDIA's disk cache, `VICTORY_DXC_HLSL_2018=1` with DXC 1.8.2505.32 beside `victory.exe` |
+
+| Run | What was its own | Frames a second | Slowest line | RAM free, at the start and at least | Pipelines being made, at most | Ended |
+|---|---|---|---|---|---|---|
+| 1 | `victory play` alone, a browser open | 3.1 (0.0 to 5.3) | 21.5 s a frame | 22 and 2.1 GB | 960 | ten minutes |
+| 2 | the same, no browser, the driver's cache warm from run 1 | 7.7 (2.0 to 14.4) | 0.5 s | 26 and 7.7 GB | 1 | `Xid 13` after 7 min 21 s |
+| 3 | `scripts/play-proton.sh` (`PLAY.cmd`'s fast list), a budget of 5,900 MB | 6.3 (0.1 to 13.6) | 19.0 s | 27 and 4.2 GB | 912 | `Xid 109` after 8 min 26 s |
+| 4 | as run 3, a budget of 4,900 MB, the driver's cache warm from run 3 | 7.7 (1.3 to 15.7) | 0.9 s | 27 and 5.9 GB | 363 | ten minutes |
+
+(Frames a second: the median, the least and the most of the layer's own lines,
+from 60 s after the first of them with 500 draws or more. Each run differs from
+the others in more than one thing and was not at the same place as they were, so
+none of these is a measured effect of one change.)
+
+- **The long frames were pipelines made for the first time.** Runs 1 and 3 had
+  them, 960 and 912 at once, run 3 with 4 GB and more of RAM free throughout.
+  Runs 2 and 4, whose pipelines the driver had kept from the run before, had no
+  line over a second. The translation ahead does not make them.
+- **The card was full in all four**: 7.76 of 8.15 GB by `nvidia-smi`. The layer's
+  own use settled at 7.28 GB in run 1 and at 6.28 GB in the others, with the
+  system's budget, 5,900 MB and 4,900 MB alike: `VICTORY_VRAM_BUDGET_MB` moves the
+  line from which new textures wait and the room for copies of buffers, and
+  does not keep the card from filling. What was in use beside the layer's own
+  count was 0.5 GB in run 1 and 1.5 GB in the others; what it is was not found.
+  `no room, new textures wait` stood in 71 of 92, 63 of 81, 66 of 79 and 95 of
+  109 of the layer's lines about it.
+- **Where the frame went**, in runs 2, 3 and 4 (medians): 130 ms a frame in runs
+  2 and 4; the submitting thread 84, 90 and 87 ms in its submissions, 21 to 22 of
+  them asking the write watch and 32 to 34 in refreshes; the card 75, 51 and 54 ms
+  for the title's lists.
+- **The faults.** Both came with the two work-arounds set. In both runs, and in
+  neither of the other two, the kernel logged `intermapRegisterDmaMapping: Failed
+  to insert new mapping node` and an assertion in `gpu_vaspace.c` first: 2 min 55 s
+  before the `Xid 13` (there with `dmaAllocMapping_GM107: can't update VA space
+  for mapping` as well) and 3 min 32 s before the `Xid 109`. In run 3 the title was
+  changing scenes then, in a frame of 1.2 s. Reserved resources were not in use
+  (`VICTORY_LEVELS_ON_DEMAND=0`, no `VICTORY_ALIAS_TARGETS`). Four runs show no
+  cause. The card recovered by itself both times.
+- **What was left out.** From 97 to 99.8 % of the dropped draws and dispatches are
+  ray tracing's resolves without the structure builder, as in a default start on
+  Windows.
+- **What was seen.** Run 1: the menus right, the world drawn, slow, much of it
+  missing. Run 2: much better in picture and in speed, "still not fully playable".
+  Run 3 was not watched. What was seen in run 4 is not written down yet.
+
+Not checked: anything against Windows, a save, sound for longer than a start, the
+Series X profile, DLSS, ray tracing, another card or distribution.

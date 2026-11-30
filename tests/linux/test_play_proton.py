@@ -31,6 +31,19 @@ exit "${FAKE_STATUS:-0}"
 """
 
 
+# As the real one does, it sets the handling of signals back to the default for what it starts: an
+# earlier stand-in did not, and a launcher whose runs Ctrl+C ended passed its test.
+INHIBIT = r"""#!/usr/bin/env python3
+import os, signal, sys
+words = sys.argv[1:]
+while words and words[0].startswith("--"):
+    words.pop(0)
+for s in (signal.SIGINT, signal.SIGHUP, signal.SIGPIPE, signal.SIGTERM):
+    signal.signal(s, signal.SIG_DFL)
+os.execvp(words[0], words)
+"""
+
+
 def fast_list():
     body = PLAY[PLAY.index("\n:fast\n"):]
     body = body[: body.index("exit /b 0")]
@@ -69,7 +82,7 @@ class PlayProton(unittest.TestCase):
         (self.proton / "proton").write_text("placeholder")
         (self.proton / "version").write_text("1 stand-in-proton\n")
         self.tool("umu-run", UMU)
-        self.tool("systemd-inhibit", '#!/usr/bin/env bash\nwhile [[ $1 == --* ]]; do shift; done\nexec "$@"\n')
+        self.tool("systemd-inhibit", INHIBIT)
         self.card(8151, 194)
         self.tool("pactl", "#!/usr/bin/env bash\necho 'Server Name: s'; echo 'Default Sink: speakers'\n")
         self.kernel("")
@@ -198,16 +211,13 @@ class PlayProton(unittest.TestCase):
         self.assertTrue(all(n in self.dry()[1] for n in names))
         self.assertFalse(any(n in self.dry("--plain")[1] for n in names))
 
-    def test_the_budget_is_for_small_cards_and_only_when_it_is_asked_or_automatic(self):
+    def test_there_is_a_budget_only_where_it_is_asked_for(self):
         def budget(*options):
             return [s for s in self.dry(*options)[2] if s.startswith("VICTORY_VRAM_BUDGET_MB")]
-        self.assertEqual(budget(), ["VICTORY_VRAM_BUDGET_MB=5900"])
-        self.assertEqual(budget("--vram-budget", "4000"), ["VICTORY_VRAM_BUDGET_MB=4000"])
-        self.assertEqual(budget("--vram-budget", "off"), [])
-        self.card(6144, 5000)
-        self.assertEqual(budget(), ["VICTORY_VRAM_BUDGET_MB=2048"])
-        self.card(24564, 500)
         self.assertEqual(budget(), [])
+        self.assertEqual(budget("--vram-budget", "4900"), ["VICTORY_VRAM_BUDGET_MB=4900"])
+        for wrong in ("auto", "off", "10", "05900"):
+            self.assertEqual(self.run_it("--vram-budget", wrong, dry=True).returncode, 2, wrong)
 
     def test_gamescope_gets_its_own_layer(self):
         self.assertNotIn("ENABLE_GAMESCOPE_WSI", self.dry()[1])
@@ -253,9 +263,31 @@ class PlayProton(unittest.TestCase):
         self.kernel("host kernel: NVRM: Xid (PCI:0000:05:00): 13, pid=1, name=main, Graphics SM\n")
         r = self.run_it()
         self.assertEqual(r.returncode, 3)
-        self.assertIn("Xid (PCI:0000:05:00): 13", r.stdout)
+        self.assertIn("Xid 13 (1 lines)", r.stdout)
         self.assertIn("failed run", r.stdout)
         self.assertEqual(self.run_it(FAKE_STATUS="5").returncode, 5, "a status of its own is kept")
+
+    def test_a_failed_mapping_fails_a_run_that_ended_well(self):
+        for line in ("NVRM: intermapRegisterDmaMapping: Failed to insert new mapping node for range 0x10-0x1F!",
+                     "NVRM: dmaAllocMapping_GM107: can't update VA space for mapping @vaddr=0x10"):
+            self.kernel(f"kernel: {line}\n")
+            r = self.run_it()
+            self.assertEqual(r.returncode, 3, line)
+            self.assertIn("failed mappings of the card's memory (1 lines)", r.stdout)
+
+    def test_each_stop_sign_is_counted_and_goes_into_the_record(self):
+        self.kernel("kernel: NVRM: Xid (PCI:0000:05:00): 13, pid=1\n" * 3 + "kernel: NVRM: Xid (PCI:0000:05:00): 109, pid=1\n"
+                    "kernel: NVRM: intermapRegisterDmaMapping: Failed to insert new mapping node for range 0x10-0x1F!\n"
+                    "kernel: Out of memory: Killed process 1 (main)\n")
+        self.run_it()
+        record = next(self.logs().glob("run-record-*.txt")).read_text()
+        self.assertIn("stop signs Xid 13 (3 lines),Xid 109 (1 lines),failed mappings of the card's memory (1 lines),out of memory (1 lines)", record)
+
+    def test_other_lines_of_the_driver_are_no_stop_sign(self):
+        self.kernel("kernel: NVRM: loading NVIDIA UNIX Open Kernel Module for x86_64  620.70.06  Release Build\n"
+                    "kernel: NVRM: memMap_IMPL: CPU mapping not supported for addressSpace: 0x1\n")
+        self.assertEqual(self.run_it().returncode, 0)
+        self.assertIn("stop signs none", next(self.logs().glob("run-record-*.txt")).read_text())
 
     def test_a_network_cards_xid_is_none(self):
         self.kernel("host kernel: r8169 0000:02:00.0 eth0: RTL8168h/8111h, XID 541, IRQ 129\n")
@@ -295,16 +327,27 @@ class PlayProton(unittest.TestCase):
         after = [(p, p.stat().st_mtime_ns) for p in sorted(self.game.parent.rglob("*"))] + [self.game.parent.stat().st_mtime_ns]
         self.assertEqual(before, after)
 
-    def test_ctrl_c_does_not_end_the_run(self):
-        p = subprocess.Popen(self.command(dry=False), env=self.environment(FAKE_SLEEP="3"), start_new_session=True,
+    def signalled(self, number):
+        """The launcher's whole process group is sent a signal while it runs, as a terminal does."""
+        (self.fake / "done").unlink(missing_ok=True)
+        (self.fake / "env").unlink(missing_ok=True)
+        p = subprocess.Popen(self.command(dry=False), env=self.environment(FAKE_SLEEP="3", FAKE_STATUS="0"), start_new_session=True,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         end = time.time() + 30
         while not (self.fake / "env").exists() and time.time() < end:
             time.sleep(0.05)
-        os.killpg(p.pid, signal.SIGINT)
+        os.killpg(p.pid, number)
         p.communicate(timeout=60)
-        self.assertEqual(p.returncode, 0)
+        return p.returncode
+
+    def test_ctrl_c_does_not_end_the_run(self):
+        self.assertEqual(self.signalled(signal.SIGINT), 0)
         self.assertTrue((self.fake / "done").exists(), "the run went on to its own end")
+
+    def test_a_closed_terminal_does_not_end_the_run(self):
+        self.assertEqual(self.signalled(signal.SIGHUP), 0)
+        self.assertTrue((self.fake / "done").exists(), "the run went on to its own end")
+        self.assertIn("stop signs none", next(self.logs().glob("run-record-*.txt")).read_text(), "and was looked at after it")
 
     def test_no_display_and_no_prefix(self):
         env = self.environment()
