@@ -162,6 +162,10 @@ beside `victory.exe`), and `VICTORY_DXC_HLSL_2018=1` goes with it. Don't
 install `d3dcompiler_47` with winetricks either: it is too old for these
 shaders.
 
+The launcher's `--fetch` and `scripts/get-dxc.sh` get DXC (Microsoft's package,
+1.8.2505.32) without PowerShell; the launcher keeps it in its own cache folder
+and passes `VICTORY_DXC` (the section on downloads below has the rest).
+
 The four passes of the RTX-cores mode (records, leaves, decode, seal), the
 upscale fallback and the in-place probe called the system's compiler alone,
 and Wine's has no `Load2`, `Load3`, `Load4` or interlocked methods on a raw
@@ -630,6 +634,10 @@ notes are kept outside the repository.
   unmaps of ranges the tree has no node for. A failed map is answered with a
   status; a failed unmap is not answered at all. The files on these paths are
   the same, byte for byte, in 620.73.04.
+  A third record, the resource server's own set of each object's mappings
+  (`rs_server.c`), is asked first by every unmap. For an unmap to reach those
+  two assertions that set and the list had to hold a mapping the tree had lost
+  (read in the source of 620.70.06 on 2026-11-30, not seen in a run).
 - **Both failed mappings came at one scene change.** Of the shaders translated
   from 7 s before to 2 s after each, 216 are the same in runs 2 and 3. Run 4
   translated 225 of them 242 to 250 s after its start and run 1 135 of them at
@@ -718,3 +726,196 @@ display, so no device is made.
   `a_read_by_range_waits_only_for_a_remapping_that_meets_it`, failed in the run
   of `main` and not in the other. Clippy's 104 findings are the same before and
   after.
+
+## Launcher checks, downloads and soak (2026-11-30)
+
+Each of these was written and tested without the title and without a card;
+what was and was not exercised is said with each. The options are listed in
+the header of `scripts/play-proton.sh`, which is not repeated here.
+
+**`--check`** runs the preflight a start runs, prints one line for each check
+(what it looked at and what it makes of it) and then how many would warn and
+how many would refuse a start. It starts nothing: no log folder, run record or
+prefix is made, no sound device is loaded, no watcher is started, and Proton is
+not run. It needs no `--game`, since the checks are of the PC; given one it
+also looks at the title's folder, `victory.exe` and Proton, and a missing one
+is a refusal. It ends with 2 where a start would have been refused. A start and
+`--check` call the same function, so what a start warns of or refuses is said
+in the same words and order. The checks are free memory, swap and zram
+together, `vm.max_map_count`, `/dev/ntsync`, free disk where the prefix and
+where the caches go, the kernel's age (the script ties 6.7 to the write
+watch's tracking), the NVIDIA driver's age (before 615,
+for Reflex), whether the kernel's log can be read, whether a sound server
+answers, which of several makers' cards renders, and whether the card that
+renders has a screen on it. The last two read `/sys/class/drm` and run no
+program on the card. The new ones only warn, and the 8 GB figures in them are
+guesses, as the script's comments say. The tests give `/proc`, `/sys` and
+`/dev` as constructed folders (`PLAY_PROTON_ROOT`, for tests only). One run on
+the development laptop, 2026-11-30 at 09:40, read the NVIDIA card's `HDMI-A-1` as
+disconnected.
+
+**`--amd`** is the counterpart of `LaunchAMD.bat`, for a PC whose card is an
+AMD or Intel one: `--dlss off`, and no Ray Reconstruction, NVIDIA frame
+generation, Reflex or ray tracing on the RTX cores. What asks for one of those
+is refused at the start with a sentence. AMD FSR 4 frame generation (2x,
+Series X profile only) is on where AMD's loader, generator and upscaler files
+are found in one folder where `victory.exe` looks; without them the start goes
+on without it and says so. The NVIDIA rows of F1's saved choices (DLSS mode,
+Ray Reconstruction, frame generation and its type, Reflex, the RTX cores) are
+taken out of the settings file before a start, because a DLSS row left in
+would turn DLSS back on over `--dlss off`; every other line is left byte for
+byte, and `--dry-run` says what would go. `nvidia-smi` is not asked, and the
+card that renders without `--card` is the one AMD or Intel card beside another
+maker's. The kernel's log is still read for NVIDIA's stop signs and
+out-of-memory kills only. The
+tests read `LaunchAMD.bat` as they read `PLAY.cmd` and hold the two argument
+lists against each other for twelve sets of answers. It has never been tried on
+an AMD or Intel card.
+
+**Downloads without PowerShell.** `scripts/get-dxc.sh` and
+`scripts/get-amd-fsr.sh` are written after their `.ps1` files: the same
+versions and the same SHA-256 of the package and of each file, with Microsoft's
+and AMD's signatures not checked on Linux, only the hashes of the signed files.
+`scripts/get-nvidia-dlss.sh --ray-reconstruction` takes Ray Reconstruction's
+two files (`sl.dlss_d.dll`, `nvngx_dlssd.dll`) from the same archive as the
+eight; without the option the eight files and the output are as before. NVIDIA's
+`get-nvidia-sdks.ps1` pins no hash (on Windows it checks NVIDIA's signature), so
+none is invented: the script prints the hashes of the two files it took. Each
+script keeps a file only if it matches, puts the files in place after all were
+checked, refuses an archive with a member path that is absolute or has `..`,
+and leaves the destination as it was on a failure. `VICTORY_FETCH_MIRROR` names
+a folder or a `file://` or `https://` address to ask in place of the makers, for
+the tests and for mirrors.
+
+`play-proton.sh --fetch` plans each need where the start looks at it and calls
+a script only for a need whose files are missing (all of one need's files there:
+not called, and it says what it found). Where Ray Reconstruction is on and
+either of its files is missing, one call gets both. AMD's upscaler file is in
+no script: the launcher says which folder it belongs in, and the start goes on
+without FSR 4 frame generation. DXC goes into the launcher's cache folder,
+`dxc` under `$XDG_CACHE_HOME/victory-proton` (`~/.cache/victory-proton` where
+that is unset), not beside `victory.exe`: the launcher only reads the title's
+folder, `victory.exe` may lie in it, the download can be made again, and one copy
+serves every prefix. The start passes `VICTORY_DXC` with that folder, on later
+starts without `--fetch` too. DXC beside `victory.exe`, `--dxc` and a `--set
+VICTORY_DXC=...` win, and nothing is fetched then. `VICTORY_FETCH_MIRROR` is
+the one `VICTORY_` variable of the shell that is not cleared: it is read only
+with `--fetch`, handed to the scripts alone and never to the title. `--dry-run
+--fetch` says which scripts would be called and calls none, and `--check` with
+`--fetch` is refused.
+
+What was exercised: the tests run the real scripts as copies, with a local
+folder as every maker's server and a stand-in `curl` that fails on any other
+address, over bytes the tests make up, so no network and no vendor bytes. Only
+`get-dxc.sh` was run for real, against Microsoft's package on 2026-11-30: the
+two files were byte for byte the ones the runs above used. NVIDIA's and AMD's
+addresses were only asked for their headers. The sizes in the launcher's header
+(about 260 MB of NVIDIA's archive, 70 MB kept and 116 MB with Ray
+Reconstruction, 30 MB of AMD's, 46 MB of DXC) are the scripts' own statements,
+not measured here. No run of `--fetch` through the launcher against a maker's
+server is on record.
+
+**The soak.** `scripts/soak-proton.sh [--pause S] [--table FILE] <runs> <minutes>
+[launcher options]` is the series the plan's Phase 3 asks for, made a script. Each
+run is the launcher with the caller's options as typed, `--close-on-fault`,
+`--minutes <minutes>` and `VICTORY_AUTOPILOT=1`, so a run ends from its own
+window, at the first stop sign or after the minutes. A rest of 120 s separates
+the runs by default, a guess said to be one. The series stops at the first stop
+sign (the launcher's status 3, or signs in the run's record) and at any other
+non-zero status, says which, and never starts a run after a failed one; a run
+that ends 0 and leaves no record to read stops it too. It never ends a run: no
+kill, no signal, no timeout; the launcher starts in the script's background,
+where Ctrl+C does not reach it, and Ctrl+C or a closed terminal on the script
+ends the series after the run that is going. After each run it reads the files of
+the launcher's log folder newer than a mark made before the run and prints one
+row: minutes, lines that count, median and least frames a second (by
+`summarize-frame-log.py`'s own code), the slowest line, the least RAM free the
+record has (today the one figure of the start; the launcher does not sample it
+during a run) and the stop signs. The rows are printed at the end and appended,
+with the date, the commit and the options (the title's folder and the home
+folder taken out), to a table file, so series can be laid side by side. Two
+series in one prefix would share the log folder and are not supported. Its 28
+tests start nothing real: a stand-in launcher writes a log folder from lines the
+tests make and ends with the status the test chooses. It has not been run with
+the real launcher and the title.
+
+**`VICTORY_MEMORY_LINES=1`** (off unless exactly 1, read once) adds one line
+beside `memory now`, once a second at most, on the thread that prints that line
+(the `victory-sweep` thread with `VICTORY_SWEEP_ASYNC=1`, else the thread that
+submits, at a present). It exists because 2.0 to 2.5 GB of the layer's own use
+of the card was in no line of a normal build (see the section above). The line
+says, each figure with what it is: host textures the title does not fill
+(render targets and what the host writes) alive, with their MB and the MB of
+aliased pages beside them; the texture blocks, their MB, the MB textures hold of
+them and the MB no texture holds (free, or resting after a texture was let go);
+the card sides of copies of title buffers and the hashes kept for them; and the
+scratch buffers host lists hold and the pool keeps, as counts and MB. Four of
+the figures read counters every build keeps already. Two are new and kept only
+with the switch on, each by one atomic add where a thing is made and one where it
+is let go: the texture blocks and the scratch buffers. Nothing takes a lock or
+walks a list, and with the switch unset no counter is touched and no line is
+printed. Left out, and said in the module's comment: how much of the blocks is
+free by itself (it needs the pools' locks, which the frames take), the
+descriptor heaps, the swap chain's buffers and the passes' own buffers. There is
+no entry for it in the F1 menu. It has not run in the title: the tests use
+constructed figures, run under Wine without a display, and the places
+that count the scratch buffers were checked by reading. No figure from it is in this document.
+
+## Probing the NVIDIA module's mappings (2026-11-30)
+
+The plan for a recording run of the title is to record, with nothing else
+changed, the map and unmap requests the user-space driver sends to the kernel
+module, to see what comes before the two faults above. The recording tools and
+their notes stay outside the repository. **A recording run of the title has not
+been made.** What was learned from the tooling and a trial without the title:
+
+- **The kernel refuses kprobe events on the module's core functions.** The first
+  design put probes on the functions that map and unmap ranges (those named in
+  the kernel lines above). The kernel answered `Could not probe notrace
+  function`: with `CONFIG_KPROBE_EVENTS_ON_NOTRACE` unset (the config of kernel
+  7.3.4 here says so) a kprobe event is taken only on a function with a place
+  for ftrace, and the module's core, everything built from NVIDIA's `src/nvidia`,
+  has none (read in the module's machine code on disk: those functions start
+  without the `__fentry__` call). The module's entry function, `nvidia_unlocked_ioctl`,
+  built by the kernel's own build, has one. perf's and BPF's kprobes were said to go
+  through the same check; that was not tried.
+- **The probes therefore sit at `nvidia_unlocked_ioctl`**, filtered in the kernel
+  to the two commands (0x57, map memory in the card's address space, and 0x58, the
+  unmap) and to the form that carries them in a transfer block (211). The
+  parameter block is fetched from user memory at entry and the status read at
+  return; only these two commands are kept. The cost of being hit by every ioctl of the driver was
+  estimated at a few microseconds a call and not measured; a run with it can
+  move the scene change against the card's ceiling, and a clean run says little.
+  What is lost against probing the inner functions: ranges the module widens by
+  page size are no longer seen, only worked out.
+- **A trial with one `vulkaninfo`, no title, on 2026-11-30 at 09:36:** the kernel
+  took the user-memory fetches, the return events and the filters (the probe's
+  full mode); 543 records, none lost, 142 maps and 128 unmaps, all in the plain
+  form (the transfer form was not used by it, and whether the title uses it is
+  open); the analysis's own sanity check clean; no line of the card in the
+  kernel's log.
+- **The driver unmaps a range with a size where nothing is mapped, and then maps
+  into the same object at that address.** 3 of the 142 maps, the ones with the
+  flag that takes the page kind from the memory, were each preceded, 7 us
+  earlier and on the same thread, by an unmap of the 64 KiB range at the address
+  the map then returned. Every other unmap, 125, has size 0 (the whole mapping)
+  and finds its mapping. The kernel answers the sized unmap with success and
+  prints nothing: the resource server's loop over the mappings that overlap the
+  range does not run, and the status stays OK (`rs_server.c`, read at 620.70.06).
+  It never reaches the tree and cannot be the cause of an assertion there. The
+  analysis counts it apart, so that an unmap which fits no map (one of the
+  explanations for the faults) is not read into it. That it is the driver
+  clearing a range it reserved when the object was made is an inference from a
+  comment in the source, not seen. If two threads ever did the pair for one
+  range, the second map would meet the first's mapping; in this trace each
+  object is used by one thread, and whether the title's load does otherwise is
+  what a recording is for.
+- **The memory handle of an unmap is not read.** All 128 unmaps carry handle 0;
+  the kernel takes the handle stored with the mapping, so the unmap record cannot
+  say which memory is let go and only its map's record can.
+
+What a recording must show before it is claimed to show anything: whether the
+user-space driver's calls before the first kernel line include an unmap that
+overlaps a mapping in part, or two threads working on one range. It needs the
+user's word, the monitor on the NVIDIA card's port, and a card with no kernel
+line of its own since the boot.

@@ -392,7 +392,12 @@ are skipped. Runs so far were started by hand, with a dozen variables.
    `scripts/get-mfg-unlocker.sh` exist. Add Ray Reconstruction's two files to
    the first, and scripts for AMD's FidelityFX files and for DXC, with the
    SHA-256 checks of their `.ps1` counterparts. The launcher runs them when
-   the prefix lacks the files, so nothing depends on an offer. The Direct3D 12
+   the prefix lacks the files, so nothing depends on an offer. (Written on
+   2026-11-30: `--ray-reconstruction`, `scripts/get-amd-fsr.sh`,
+   `scripts/get-dxc.sh`, and the launcher's `--fetch`, which is asked for and
+   not automatic; DXC goes to the launcher's cache, not the prefix. None has
+   fetched through the launcher from a maker's server yet:
+   `docs/linux-proton.md`.) The Direct3D 12
    Agility SDK is not needed under Proton (vkd3d-proton is the D3D12 there),
    and `on_wine()` already keeps `victory play` from offering it.
 4. Steam on Linux: `victory.exe` itself as a non-Steam game with Proton
