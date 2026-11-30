@@ -1427,6 +1427,23 @@ pub fn on_failure(report: fn(&str) -> !) {
     let _ = ON_FAILURE.set(report);
 }
 
+/// What the runtime does when the F1 menu asks for an orderly end of the run (a restart
+/// by the launcher, `VICTORY_RESTART_FILE`): starts it and returns at once. It is called on the
+/// thread that presents, after `Present`, and must not wait for anything: the end itself runs
+/// on threads of the runtime's own. Set at start, once, as [`on_failure`] is.
+static ON_END_ASKED: OnceLock<fn(&'static str)> = OnceLock::new();
+
+/// Sets what the F1 menu's ask for an orderly end does; the argument it is called with says
+/// why, for the log.
+pub fn on_end_asked(ask: fn(&'static str)) {
+    let _ = ON_END_ASKED.set(ask);
+}
+
+/// What [`on_end_asked`] set, if it was set.
+pub(crate) fn end_asked() -> Option<fn(&'static str)> {
+    ON_END_ASKED.get().copied()
+}
+
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`VICTORY_D3D12_DEBUG=1` in a
 /// diagnostics build names the command).

@@ -18,7 +18,9 @@
 //! `victory-settings.txt` in the repository's folder and applies it at every
 //! start) and takes effect at the next start; "SAVE AND RESTART" starts the
 //! launcher again (`VICTORY_MENU_PLAY`, with `VICTORY_MENU_ARGS`) and ends
-//! this run. The `VICTORY_MENU_...` settings are the launcher's own choices
+//! this run. With `VICTORY_RESTART_FILE` set (`scripts/play-proton.sh`, where PowerShell is
+//! none) the restarts write a request file and ask for an orderly end instead, and the
+//! launcher starts the game again (`restart_request`). The `VICTORY_MENU_...` settings are the launcher's own choices
 //! (DLSS mode, frame generation, frame rate, console, picture size), which it
 //! turns into the layer's switches; the others are the switches themselves.
 //!
@@ -760,6 +762,24 @@ enum Then {
 }
 
 impl Then {
+    /// What the restart's request says the next start does first ([`restart_request`]).
+    fn word(self) -> &'static str {
+        match self {
+            Then::Play => "play",
+            Then::Preload => "preload",
+            Then::ClearShaders => "clear-shaders",
+        }
+    }
+
+    /// Why the run is asked to end, for the log of its ending ([`crate::on_end_asked`]).
+    fn why(self) -> &'static str {
+        match self {
+            Then::Play => "restart from the F1 menu",
+            Then::Preload => "preload from the F1 menu",
+            Then::ClearShaders => "clearing the shaders from the F1 menu",
+        }
+    }
+
     /// The PowerShell that sets the start's variable, before the launcher's command.
     fn switch(self) -> &'static str {
         match self {
@@ -769,6 +789,59 @@ impl Then {
         }
     }
 }
+
+/// `VICTORY_RESTART_FILE=<path>`, read once (the launcher sets it with `--set`, and with it
+/// `VICTORY_MENU_ARGV`, `victory play`'s own list of what a restart carries): a restart from this
+/// menu is not a PowerShell started in a new console (a stub under Wine, where the run then
+/// just ended) but a request written to `<path>.asked` and an ask for an orderly end
+/// ([`crate::on_end_asked`]); the launcher, when this process has ended, reads `<path>` and starts
+/// the game again. Unset (the default, and on Windows without that launcher), `restart_as` is as
+/// it was.
+fn restart_file() -> Option<&'static std::path::Path> {
+    static FILE: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    FILE.get_or_init(|| std::env::var_os("VICTORY_RESTART_FILE").filter(|p| !p.is_empty()).map(Into::into)).as_deref()
+}
+
+/// The text of a restart's request: what the launcher reads (`scripts/play-proton.sh`) to start
+/// the game again. UTF-8, lines ended by LF, each `word`, a space and the rest:
+///
+/// ```text
+/// victory restart 1
+/// then play|preload|clear-shaders
+/// arg <text>              one for each argument of the next start, in order; the first is `play`
+/// ```
+///
+/// and, added by the ending thread when it has ended what it could, and before it renames the
+/// file from `<path>.asked` to `<path>` as its last act (a run that died in between restarts
+/// nothing): `drained yes|no <ms>` and `end`.
+///
+/// `arg <text>`: the text is the argument as it was, data and never a command line: spaces,
+/// quotes, `$(...)`, a leading dash and everything else stand for themselves. Escaped are
+/// the escape itself and the two bytes that end a line: `\` is written `\\`, LF `\n` and CR `\r`. A reader takes
+/// the line after `arg ` up to its LF and undoes those three. An empty argument is `arg ` and
+/// nothing after the space.
+///
+/// `argv`: the arguments joined by tabs (`VICTORY_MENU_ARGV`; none holds a tab).
+fn restart_request(then: Then, argv: &str) -> String {
+    let mut text = format!("victory restart 1\nthen {}\n", then.word());
+    for arg in argv.split('\t') {
+        text.push_str("arg ");
+        for c in arg.chars() {
+            match c {
+                '\\' => text.push_str("\\\\"),
+                '\n' => text.push_str("\\n"),
+                '\r' => text.push_str("\\r"),
+                c => text.push(c),
+            }
+        }
+        text.push('\n');
+    }
+    text
+}
+
+/// Whether an end was asked for already (by this menu's restart): one request is enough, and a
+/// second Enter while the run goes on presenting must not write another.
+static END_ASKED: AtomicBool = AtomicBool::new(false);
 
 fn get(var: &str) -> String {
     std::env::var(var).unwrap_or_default()
@@ -1567,6 +1640,11 @@ impl Menu {
     /// hand), with the command this process was started with (a save import, which must not
     /// leave the game running; the settings' restarts keep asking for the launcher).
     fn restart_as(&mut self, then: Then, own_command: bool) {
+        // Taken only with `VICTORY_RESTART_FILE` ([`restart_file`]); everything below is as it was.
+        if let Some(file) = restart_file() {
+            self.ask_end(file, then, own_command);
+            return;
+        }
         let quoted = |s: &std::ffi::OsStr| single_quoted(&s.to_string_lossy());
         let (play, args) = match std::env::var_os("VICTORY_MENU_PLAY").filter(|play| !play.is_empty()) {
             // By its variable, not its text: PowerShell also reads typographic quotes as quotes,
@@ -1621,6 +1699,51 @@ impl Menu {
                 self.note = "SAVED, BUT THE RESTART FAILED".to_owned();
             }
         }
+    }
+
+    /// A restart by the launcher ([`restart_file`]): writes the request under a name that is not
+    /// yet the valid one, `<file>.asked`, asks the runtime for an orderly end and returns, on the
+    /// thread that presents (the menu is called after `Present`): it goes on presenting and is never
+    /// stalled by the end, which runs on threads of the runtime's own. The ending thread makes the
+    /// request valid by renaming it, as its last act. One small write of under a kilobyte, once.
+    ///
+    /// Fails honestly, in the log and in the note, and leaves no file: no `VICTORY_MENU_ARGV` (the
+    /// start was not made by a launcher that gives it), no function registered by
+    /// [`crate::on_end_asked`] (nothing would end the run, and a request nobody completes is
+    /// only a file), a request that cannot be written. `own_command` (a save import) says nothing
+    /// to the note on success: `import_save` reads a note as its failure.
+    fn ask_end(&mut self, file: &std::path::Path, then: Then, own_command: bool) {
+        let Some(argv) = std::env::var("VICTORY_MENU_ARGV").ok().filter(|argv| !argv.is_empty()) else {
+            tracing::warn!("settings menu: restart by file asked for, but VICTORY_MENU_ARGV is not set (or not text); not restarting");
+            self.note = "SAVED, BUT NO RESTART ARGUMENTS: START AGAIN".to_owned();
+            return;
+        };
+        let Some(ask) = super::end_asked() else {
+            tracing::warn!(file = %file.display(), "settings menu: restart by file asked for, but nothing is registered to end the run (on_end_asked); not restarting");
+            self.note = "SAVED, BUT THE RUN CANNOT END ITSELF: START AGAIN".to_owned();
+            return;
+        };
+        if END_ASKED.swap(true, Ordering::AcqRel) {
+            if !own_command {
+                self.note = "RESTARTING: THE GAME ENDS IN A MOMENT".to_owned();
+            }
+            return;
+        }
+        let mut asked = file.as_os_str().to_owned();
+        asked.push(".asked");
+        let asked = std::path::PathBuf::from(asked);
+        if let Err(e) = std::fs::write(&asked, restart_request(then, &argv)) {
+            tracing::warn!(error = %e, file = %asked.display(), "settings menu: the restart's request was not written; not restarting");
+            let _ = std::fs::remove_file(&asked);
+            END_ASKED.store(false, Ordering::Release);
+            self.note = "SAVED, BUT THE RESTART FAILED".to_owned();
+            return;
+        }
+        tracing::info!(file = %asked.display(), ?then, "settings menu: restart asked; the run ends in a moment");
+        if !own_command {
+            self.note = "RESTARTING: THE GAME ENDS IN A MOMENT".to_owned();
+        }
+        ask(then.why());
     }
 
     /// The warm-up start ([`warmup_seconds`]): once the game has drawn whole
@@ -2351,6 +2474,178 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+    }
+
+    /// A reader of the request as the launcher reads it: the lines, `arg `'s text with the three
+    /// escapes undone. Only here: the launcher is not Rust.
+    fn read_request(text: &str) -> (String, Vec<String>) {
+        assert!(text.ends_with('\n'), "a request ends its last line");
+        let mut lines = text.split_terminator('\n');
+        assert_eq!(lines.next(), Some("victory restart 1"));
+        let then = lines.next().and_then(|l| l.strip_prefix("then ")).expect("a `then` line").to_owned();
+        let args = lines
+            .map(|line| {
+                let raw = line.strip_prefix("arg ").unwrap_or_else(|| panic!("not an arg line: {line:?}"));
+                let (mut out, mut chars) = (String::new(), raw.chars());
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\\' => out.push(match chars.next() {
+                            Some('n') => '\n',
+                            Some('r') => '\r',
+                            Some('\\') => '\\',
+                            other => panic!("an escape that is none: {other:?}"),
+                        }),
+                        c => out.push(c),
+                    }
+                }
+                out
+            })
+            .collect();
+        (then, args)
+    }
+
+    /// The request's exact bytes, for the names the restart test above uses, and for arguments a
+    /// shell or a line would take apart: each is one `arg` line, as it was.
+    #[test]
+    fn a_request_holds_each_argument_as_it_was() {
+        let game = "C:\\Game directory\\Player’s game.exe";
+        let argv = ["play", game, "--restarted", "--res", "1440", "--set", "VICTORY_X=雪 a b"].join("\t");
+        assert_eq!(
+            restart_request(Then::Preload, &argv),
+            "victory restart 1\nthen preload\narg play\narg C:\\\\Game directory\\\\Player’s game.exe\narg --restarted\n\
+             arg --res\narg 1440\narg --set\narg VICTORY_X=雪 a b\n"
+        );
+        assert_eq!(restart_request(Then::Play, "play").lines().nth(1), Some("then play"));
+        assert_eq!(restart_request(Then::ClearShaders, "play").lines().nth(1), Some("then clear-shaders"));
+        let hostile = [
+            "play",
+            "-rf",
+            "--set",
+            "VICTORY_A=$(touch /tmp/x) `id` ; & | > < * ? ~ %PATH% $HOME",
+            "VICTORY_B='single' \"double\" it’s",
+            "a b  c",
+            "two\nlines\r\nand\rmore",
+            "back\\slash\\n and a real \\",
+            "",
+            "ends with a backslash\\",
+            "arg fake\nthen play",
+        ];
+        let text = restart_request(Then::Play, &hostile.join("\t"));
+        // one line each, whatever the argument holds: a line break in one does not make another
+        assert_eq!(text.lines().count(), 2 + hostile.len(), "{text:?}");
+        assert_eq!(text.matches('\n').count(), 2 + hostile.len());
+        assert!(text.lines().skip(2).all(|line| line.starts_with("arg ")), "{text:?}");
+        assert_eq!(read_request(&text), ("play".to_owned(), hostile.map(str::to_owned).to_vec()));
+        // spelled out for the three escapes
+        assert!(text.contains("\narg two\\nlines\\r\\nand\\rmore\n"), "{text:?}");
+        assert!(text.contains("\narg back\\\\slash\\\\n and a real \\\\\n"), "{text:?}");
+        assert!(text.contains("\narg \narg ends with a backslash\\\\\n"), "{text:?}");
+    }
+
+    /// What a child of these tests (the same test program, one test) is given to do.
+    const CHILD: &str = "VICTORY_TEST_RESTART_BY_FILE_CHILD";
+
+    /// The test program again on one test, in `dir`, with the restart's variables as given and
+    /// the others of the layer's gone; its result file is `dir/result.txt`.
+    fn child(test: &str, dir: &std::path::Path, env: &[(&str, &std::path::Path)]) -> std::process::ExitStatus {
+        let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+        run.arg("--exact").arg(test).current_dir(dir).env(CHILD, dir.join("result.txt"));
+        for name in ["VICTORY_RESTART_FILE", "VICTORY_MENU_ARGV", "VICTORY_MENU_PLAY", "VICTORY_MENU_ARGS", "VICTORY_PRELOAD"] {
+            run.env_remove(name);
+        }
+        for (name, value) in env {
+            run.env(name, value);
+        }
+        run.status().unwrap()
+    }
+
+    /// The asks the child's function was given.
+    static ASKS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+    fn counted(why: &'static str) {
+        ASKS.lock().unwrap().push(why);
+    }
+
+    /// With `VICTORY_RESTART_FILE`, a restart writes `<file>.asked`, asks once for the end and
+    /// comes back to its caller, which goes on (here: asks again, and a save import asks too);
+    /// the file that is valid is not there, and no PowerShell is started (its path is one that
+    /// cannot start).
+    #[test]
+    fn a_restart_by_file_asks_for_the_end_and_returns() {
+        let file = std::env::var_os(CHILD).map(|_| std::path::PathBuf::from(std::env::var_os("VICTORY_RESTART_FILE").unwrap()));
+        if let Some(file) = file {
+            crate::host::on_end_asked(counted);
+            let mut menu = Menu::new();
+            menu.restart(Then::Preload);
+            // back here, with the end asked once
+            assert_eq!(*ASKS.lock().unwrap(), ["preload from the F1 menu"], "{}", menu.note);
+            let asked = std::path::PathBuf::from(format!("{}.asked", file.display()));
+            assert!(asked.is_file() && !file.exists());
+            // Enter again, and the import's: no second request, no second ask
+            menu.restart(Then::Play);
+            menu.restart_as(Then::Play, true);
+            assert_eq!(ASKS.lock().unwrap().len(), 1);
+            assert_eq!(std::fs::read_to_string(&asked).unwrap().lines().nth(1), Some("then preload"));
+            std::fs::write(std::env::var_os(CHILD).unwrap(), format!("back\n{}\n", menu.note)).unwrap();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("restart request");
+        let argv = ["play", "C:\\Game directory\\Player’s game.exe", "--restarted", "--set", "VICTORY_X=a b $(x)"].join("\t");
+        let argv_path = std::path::PathBuf::from(&argv);
+        let status = child(
+            "host::menu::tests::a_restart_by_file_asks_for_the_end_and_returns",
+            dir.path(),
+            &[("VICTORY_RESTART_FILE", &file), ("VICTORY_MENU_ARGV", &argv_path), ("VICTORY_MENU_PLAY", std::path::Path::new("Z:\\none\\cannot start.ps1"))],
+        );
+        assert!(status.success(), "the child ended with {status}: its restart did not come back, or a check in it failed");
+        let result = std::fs::read_to_string(dir.path().join("result.txt")).expect("the child came back from the restart");
+        assert!(result.starts_with("back\n"), "{result}");
+        let asked = std::fs::read_to_string(dir.path().join("restart request.asked")).unwrap();
+        assert_eq!(
+            asked,
+            "victory restart 1\nthen preload\narg play\narg C:\\\\Game directory\\\\Player’s game.exe\narg --restarted\narg --set\narg VICTORY_X=a b $(x)\n"
+        );
+        assert!(!file.exists(), "the valid name is the ending thread's");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "only the request and the result");
+    }
+
+    /// No function registered to end the run, no list of arguments: said (the note), no file left,
+    /// and the caller is not left waiting for an end that nobody will make.
+    #[test]
+    fn a_restart_by_file_that_cannot_end_the_run_leaves_no_file() {
+        if let Some(result) = std::env::var_os(CHILD) {
+            let file = std::path::PathBuf::from(std::env::var_os("VICTORY_RESTART_FILE").unwrap());
+            let mut notes = Vec::new();
+            // nothing registered, a list given
+            let mut menu = Menu::new();
+            menu.restart(Then::Play);
+            notes.push(std::mem::take(&mut menu.note));
+            // registered, no list
+            crate::host::on_end_asked(counted);
+            // SAFETY: the child's one thread that reads it, here, before any other test runs.
+            unsafe { std::env::remove_var("VICTORY_MENU_ARGV") };
+            menu.restart(Then::Play);
+            notes.push(std::mem::take(&mut menu.note));
+            assert!(ASKS.lock().unwrap().is_empty());
+            assert!(!file.exists() && !std::path::PathBuf::from(format!("{}.asked", file.display())).exists());
+            std::fs::write(result, notes.join("\n")).unwrap();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("restart");
+        let status = child(
+            "host::menu::tests::a_restart_by_file_that_cannot_end_the_run_leaves_no_file",
+            dir.path(),
+            &[("VICTORY_RESTART_FILE", &file), ("VICTORY_MENU_ARGV", std::path::Path::new("play"))],
+        );
+        assert!(status.success(), "the child ended with {status}");
+        let notes = std::fs::read_to_string(dir.path().join("result.txt")).unwrap();
+        let notes: Vec<&str> = notes.lines().collect();
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].contains("CANNOT END ITSELF") && notes[1].contains("NO RESTART ARGUMENTS"), "{notes:?}");
+        assert!(notes.iter().all(|n| n.len() <= COLUMNS as usize && n.bytes().all(|c| glyph(c) != glyph(b'#'))), "{notes:?}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "only the result");
     }
 
     #[test]
