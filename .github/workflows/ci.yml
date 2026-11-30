@@ -67,7 +67,12 @@ jobs:
 
       # Hard checks. Neither builds the workspace: the policy builds only xtask, for
       # the runner itself.
+      # No bytecode is written beside the sources: the policy check below looks at
+      # every file git does not ignore, and the first run that got this far failed
+      # on the .pyc files this step had left (they are ignored now as well).
       - name: Launcher tests (Python)
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
         run: python3 -m unittest discover -s tests/linux
       - name: Asset policy
         run: cargo xtask policy
