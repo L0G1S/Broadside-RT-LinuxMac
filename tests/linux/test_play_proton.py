@@ -38,6 +38,8 @@ env > "$FAKE/env"
 # what each start was given, one argument after another each ended by a NUL byte, which no argument can hold
 n=$(( $(cat "$FAKE/runs" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE/runs"
 printf '%s\0' "$@" > "$FAKE/argv-$n"
+# (and the environment of each start: `env` above is the last start's, and a restart's clearing is for one start)
+env > "$FAKE/env-$n"
 # a kernel line that comes with the start of one run only; and a run of its own length and status
 [[ ! -f $FAKE/sign-in-$n ]] || cp "$FAKE/sign-in-$n" "$FAKE/kernel-lines"
 sleep_for=${FAKE_SLEEP:-0}; [[ ! -f $FAKE/sleep-$n ]] || sleep_for=$(<"$FAKE/sleep-$n")
@@ -2130,14 +2132,92 @@ class PlayProton(unittest.TestCase):
         env = (self.fake / "env").read_text()
         self.assertNotIn("VICTORY_PRELOAD", env)
         self.assertNotIn("VICTORY_CLEAR_SHADERS", env)
+        self.assertNotIn("VICTORY_CLEAR_SHADERS", "".join(self.env_of(2)), "the second start, whole")
+        self.assertNotIn("restart environment", next(self.logs().glob("run-record-*.txt")).read_text())
         self.assertEqual(r.returncode, 0)
 
-    def test_clearing_the_shaders_is_a_plain_restart_and_says_it_is_not_made(self):
+    def env_of(self, run):
+        """The environment start number `run` was given, as the stand-in program saw it."""
+        return (self.fake / f"env-{run}").read_text().splitlines()
+
+    CLEARING = "VICTORY_CLEAR_SHADERS=1"
+    CLEARING_SAID = "the menu asked for the shader caches to be cleared: this start is given VICTORY_CLEAR_SHADERS=1"
+
+    def test_clearing_the_shaders_is_the_restarts_environment_for_that_start_alone_and_says_so(self):
         self.ask(1, then="clear-shaders")
         r = self.again()
+        self.assertEqual((r.returncode, self.starts()), (0, 2), r.stdout + r.stderr)
+        self.assertNotIn(self.CLEARING, self.env_of(1), "the first start is a plain one")
+        self.assertIn(self.CLEARING, self.env_of(2), "the process' environment is where victory.exe reads it, before --set")
+        self.assertEqual(r.stdout.count(self.CLEARING_SAID), 1, r.stdout)
+        self.assertIn("so victory.exe deletes them before the title runs (this start only)", r.stdout)
+        self.assertLess(r.stdout.index(self.CLEARING_SAID), r.stdout.index("starting again (start 2"))
+        # not among the arguments, which are the request's own and whole
+        self.assertEqual(self.argv(2)[1:], [a.encode() for a in self.carried()])
+        self.assertFalse([a for a in self.argv(2) if b"CLEAR_SHADERS" in a])
+        text = next(self.logs().glob("run-record-*.txt")).read_text()
+        self.assertEqual(text.count("restart environment VICTORY_CLEAR_SHADERS=1 (this start only)"), 1, text)
+        self.assertIn("; then clear-shaders", text)
+        self.assertNotIn(self.CLEARING, (self.fake / "args").read_text(), "nor in what the program is given")
+
+    def test_a_later_restart_of_the_series_does_not_clear_again(self):
+        self.ask(1, then="clear-shaders")
+        self.ask(2, then="play")
+        self.ask(3, then="play")
+        r = self.again()
+        self.assertEqual((r.returncode, self.starts()), (0, 4), r.stdout + r.stderr)
+        self.assertEqual([self.CLEARING in self.env_of(n) for n in (1, 2, 3, 4)], [False, True, False, False])
+        self.assertEqual(r.stdout.count(self.CLEARING_SAID), 1, r.stdout)
+        for n in (3, 4):
+            self.assertFalse([a for a in self.argv(n) if b"CLEAR_SHADERS" in a])
+        text = next(self.logs().glob("run-record-*.txt")).read_text()
+        self.assertEqual(text.count("restart environment VICTORY_CLEAR_SHADERS"), 1, text)
+        # the request that asks again is cleared again, and the one after it is not
+        self.fake.joinpath("runs").unlink()
+        for n in (1, 2, 3):
+            (self.fake / f"env-{n}").unlink()
+        self.ask(1, then="clear-shaders")
+        self.ask(2, then="clear-shaders")
+        self.ask(3, then="play")
+        self.ask(4, asked_only=True)
+        r = self.again()
+        self.assertEqual([self.CLEARING in self.env_of(n) for n in (1, 2, 3, 4)], [False, True, True, False], r.stdout)
+
+    def test_a_plain_restart_and_a_start_with_no_request_are_given_no_clearing(self):
+        self.ask(1)
+        r = self.again()
+        self.assertEqual((r.returncode, self.starts()), (0, 2), r.stdout + r.stderr)
+        self.assertEqual([[l for l in self.env_of(n) if "CLEAR_SHADERS" in l] for n in (1, 2)], [[], []])
+        self.assertNotIn("CLEAR_SHADERS", r.stdout)
+        self.assertNotIn("restart environment", next(self.logs().glob("run-record-*.txt")).read_text())
+        # what the shell holds is not this start's (the launcher clears it, and says so), the first start's too
+        (self.fake / "runs").unlink()
+        r = self.again(VICTORY_CLEAR_SHADERS="1")
         self.assertEqual(self.starts(), 2, r.stdout)
-        self.assertEqual(r.stdout.count("the menu asked for the shader caches to be cleared: they are not cleared from here"), 1)
-        self.assertNotIn("VICTORY_CLEAR_SHADERS", (self.fake / "env").read_text())
+        self.assertEqual([[l for l in self.env_of(n) if "CLEAR_SHADERS" in l] for n in (1, 2)], [[], []])
+        self.assertIn("left out of this start, set in your shell: VICTORY_CLEAR_SHADERS", r.stderr)
+
+    def test_hostile_arguments_in_a_clearing_request_arrive_whole_and_run_nothing(self):
+        hostile = [a.replace("@", self.tmp.name) for a in self.HOSTILE]
+        args = hostile[:1] + list(self.carried()[1:]) + hostile[1:]
+        self.ask(1, a_request(then="clear-shaders", args=args))
+        r = self.again()
+        self.assertEqual((r.returncode, self.starts()), (0, 2), r.stdout + r.stderr)
+        self.assertEqual(self.argv(2)[1:], [a.encode() for a in args])
+        self.assertIn(self.CLEARING, self.env_of(2))
+        self.assertEqual([p.name for p in Path(self.tmp.name).glob("pwned*")], [], "nothing was run from an argument")
+
+    def test_a_clearing_restart_that_is_not_made_clears_nothing(self):
+        self.ask(1, then="clear-shaders", drained="no 9")
+        r = self.again()
+        self.nothing_more(r, "the run ended without the card drained")
+        self.assertNotIn("CLEAR_SHADERS", r.stdout)
+        self.assertEqual([l for l in self.env_of(1) if "CLEAR_SHADERS" in l], [])
+
+    def test_a_dry_run_says_nothing_of_clearing_and_starts_nothing(self):
+        r = self.run_it(dry=True)
+        self.assertNotIn("CLEAR_SHADERS", r.stdout + r.stderr)
+        self.assertEqual(self.starts(), 0)
 
     def test_two_restarts_in_a_row_are_one_series(self):
         for run in (1, 2):

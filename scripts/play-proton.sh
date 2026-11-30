@@ -95,7 +95,15 @@
 # guess, against a title that asks for a restart at once every time). A run that left no request ends as
 # before and is told nothing. `then preload` is answered with a plain restart and a line that says so: the
 # preload starts the precompile's processes on the card, whose limit has not been tried there. `then
-# clear-shaders` is a plain restart and a line too: the shader caches are not cleared from here.
+# clear-shaders` is a restart whose one start has VICTORY_CLEAR_SHADERS=1 in its environment, as the
+# menu's restart on Windows sets it (`$env:VICTORY_CLEAR_SHADERS='1'` before the command): victory.exe
+# reads it from the process' environment at the start of `play`, before it clears the VICTORY_ variables
+# of the environment and applies --set (apps/victory/src/main.rs), so a --set VICTORY_CLEAR_SHADERS=1 would
+# be read too late and is not used for it. It then deletes the cache's `shaders` and `pipelines` folders
+# (not the translated title, settings, saves or logs) before the title runs, and says what it freed. The
+# variable is exported for that start alone and unset when it has ended, so a later restart of the series
+# (`then play`) clears nothing, and it is not among the arguments the request carries. One sentence says
+# so when the start is made, and the run's record has a `restart environment` line.
 # What belongs to one run and what to all of them: the run's record, the kernel's lines, the watcher (so
 # --close-on-fault and --minutes hold for the whole series: the time counts from the first start and is
 # not begun again at a restart) and --fetch (before the first start only) are one for all of them; each
@@ -1186,7 +1194,7 @@ again() {
     ((quick_restarts <= quick_limit)) || no_restart "the title asked for a restart $quick_limit times in a row, each of a run of under $quick_seconds seconds, and a start more is not made (a limit that is a guess)" || return 1
     case $req_then in
         preload) restart_note="the menu asked for a preload: it is not made from here (its precompile's limit on the card has not been tried), so this is a plain restart" ;;
-        clear-shaders) restart_note="the menu asked for the shader caches to be cleared: they are not cleared from here, so this is a plain restart" ;;
+        clear-shaders) restart_note="the menu asked for the shader caches to be cleared: this start is given VICTORY_CLEAR_SHADERS=1, so victory.exe deletes them before the title runs (this start only)" ;;
     esac
     argv=("${program[0]}" "${req_args[@]}")
 }
@@ -1195,20 +1203,29 @@ again() {
 # with the run where something of Wine's outlives it
 starts=1
 argv=("${program[@]}")
+# clearing: the start about to be made is the one a `then clear-shaders` request asked for. victory.exe reads
+# VICTORY_CLEAR_SHADERS from the process' environment before it applies --set (see the header), so it is
+# exported here for that one start and unset as soon as it has ended: the next start's own request decides.
+clearing=
 [[ -z $asked_mark ]] || rm -f -- "$asked_mark"
 while :; do
     status=0
     if [[ -n $request ]]; then rm -f -- "$request" "$request.asked"; fi
     run_began=$(date +%s)
+    if [[ -n $clearing ]]; then export VICTORY_CLEAR_SHADERS=1; fi
     setsid --wait "${inhibit[@]}" "${run[@]}" "${argv[@]}" {gate}>&- || status=$?
+    unset VICTORY_CLEAR_SHADERS
     [[ -n $request ]] || break
+    clearing=
     if again $(($(date +%s) - run_began)); then
         say "ended with status $status"
         [[ -z $restart_note ]] || say "$restart_note"
+        [[ $req_then != clear-shaders ]] || clearing=1
         starts=$((starts + 1))
         say "starting again (start $starts; its log goes to $logs)"
         {
             echo "restart $((starts - 1)) $(date '+%F %T'): the start before it ended with status $status; then $req_then"
+            [[ -z $clearing ]] || echo "restart environment VICTORY_CLEAR_SHADERS=1 (this start only)"
             for a in "${argv[@]}"; do echo "restart argument $(masked "$a")"; done
         } >> "$record"
     else
