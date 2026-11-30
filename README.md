@@ -881,6 +881,8 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
 - [docs/hdr.md](docs/hdr.md): HDR10 output, what the title is told, and what DLSS and frame generation see.
 - [docs/linux-proton.md](docs/linux-proton.md): building on Linux and first
   runs under Proton (experimental).
+- [docs/linux-macos-plan.md](docs/linux-macos-plan.md): the plan for Linux
+  and then macOS, phase by phase, and how each step is checked.
 - [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md): the title's ray tracing
   and the light estimate.
 - [docs/asset-policy.md](docs/asset-policy.md): what may and may not be in this

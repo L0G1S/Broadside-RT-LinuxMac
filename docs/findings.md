@@ -376,8 +376,8 @@ worth measuring, and the only one of these that can plausibly reach 15 fps at Se
 One PC: Ryzen 9 9950X3D (16 cores, 32 threads), 64 GB, RTX 5080 16 GB (driver 621.24),
 Windows 11 26300, NVMe SSD. Series X profile, 2560x1440 output, DLSS Performance, frame
 generation off, diagnostics build at `df2daaf`, pipelines made ahead with `victory warm`.
-Two runs over the same stretch of the title, from the same save: the cutscenes of Lucia's
-arrest, the café and the prison interview, then Jason's introduction on the boat and a
+Two runs over the same stretch of the title, from the same save: the opening cutscenes,
+then a later introduction on a boat and a
 minute standing still on it. Run A with the launcher's settings, run B the same plus
 `VICTORY_BVH_BUILDER=1` (and `VICTORY_BVH_TRACE=1`). Figures are the log's ten-second lines;
 "steady" is the last 70 s of each run, on the boat, where `draws/frame` agrees within 5 %.
@@ -465,7 +465,7 @@ DLSS Frame Generation 4x (Streamline 2.14.16, NGX 310.9.16), release build at `a
 (`victory warm --used`) on one shared `victory.exe` path so every run hits the same driver
 cache.
 
-Three runs over the same outdoor stretch from the Jason's House post-first-mission save
+Three runs over the same outdoor stretch from a save made just after the first mission
 (discussion #573), restored from an identical snapshot before each start and driven by the
 same 120 s `VICTORY_KEYS_FILE` camera and walk sequence. Run A is unmodified `a4d05e7`;
 run B adds #666 (splitting `VIEW_SHAPES` out of `VIEWS`, 64-bit `FxHasher` maps and a

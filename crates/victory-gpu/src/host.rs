@@ -3571,7 +3571,7 @@ fn take_spare_wb<T>(spare: &mut Spare<T>, size: u64, wb: bool, is_wb: impl Fn(&T
 ///
 /// A small first chunk ([`SCRATCH_FIRST`]) asked for while none of them is
 /// kept is a kept 4 MiB one of the same memory. Without that, on an RTX 5080
-/// (Jason's balcony, Series S) the spares sat at their bound the whole time,
+/// (a balcony scene, Series S) the spares sat at their bound the whole time,
 /// all of them 4 MiB ones, while some 35 small first chunks a frame were made
 /// new and as many came back past the bound and were freed (about 1 ms each,
 /// a committed upload buffer).
