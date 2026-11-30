@@ -2302,13 +2302,41 @@ fn placeholders_freed(at: usize, len: usize) {
         return;
     }
     if len == 0 {
-        held.remove(&at);
+        // `VICTORY_PLACEHOLDER_PARTS=1`: a part the title had split off and lets go by its own
+        // address is taken out of the reservation it was of. Without it only a reservation let go
+        // by its beginning is forgotten, and the part stays a known hole: memory that comes to be
+        // at its address with nobody telling is then not seen written until `look_at_holes` gets
+        // there. Only a host that cannot be asked (Wine) goes by this record.
+        if crate::asked_for!("VICTORY_PLACEHOLDER_PARTS") {
+            placeholder_part_freed(&mut held, at, allocation_end(at, at));
+        } else {
+            held.remove(&at);
+        }
         return;
     }
     let end = at.saturating_add(len);
     let gone: Vec<usize> = held.range(..end).filter(|&(_, &e)| e > at).map(|(&s, _)| s).collect();
     for start in gone {
         held.remove(&start);
+    }
+}
+
+/// `[at, end)`, as the host gives the allocation's end, let go out of the reservation that holds
+/// it: what lies on either side of it stays. An end not known takes the whole reservation, which
+/// costs questions to the host but loses nothing.
+fn placeholder_part_freed(held: &mut BTreeMap<usize, usize>, at: usize, end: usize) {
+    let Some((start, whole)) = held.range(..=at).next_back().map(|(&s, &e)| (s, e)).filter(|&(_, e)| e > at) else {
+        return;
+    };
+    held.remove(&start);
+    if end <= at {
+        return;
+    }
+    if start < at {
+        held.insert(start, at);
+    }
+    if end < whole {
+        held.insert(end, whole);
     }
 }
 
@@ -4959,6 +4987,9 @@ mod tests {
     fn what_is_left_alone_is_no_known_hole() {
         let _one = crate::watch::one_view_test();
         let p = placeholder(3);
+        // As the runtime does for the title's: a host that cannot be asked (Wine) goes by this
+        // (`super::placeholder`). `title_memory_freed` below takes it back.
+        super::title_placeholder_reserved(p, 3 * BLOCK);
         let known = |block: usize| published(p + block * BLOCK, p + (block + 1) * BLOCK);
         let ask = || writes(p, p + 3 * BLOCK, true).expect("as a view");
         ask();
@@ -4992,6 +5023,47 @@ mod tests {
                 VirtualFree((p + block * BLOCK) as *mut _, 0, MEM_RELEASE);
             }
         }
+    }
+
+    /// A part of a placeholder let go by its own address is a placeholder no more, and the parts
+    /// beside it still are, as far as the runtime's own record goes.
+    #[test]
+    fn a_part_let_go_is_no_placeholder() {
+        let _one = crate::watch::one_view_test();
+        let parts = |held: &BTreeMap<usize, usize>| held.iter().map(|(&s, &e)| (s, e)).collect::<Vec<_>>();
+        // The middle, the beginning, the end, all of it, beside it, and with no end known.
+        for (at, end, left) in [
+            (20, 30, vec![(10, 20), (30, 50)]),
+            (10, 20, vec![(20, 50)]),
+            (40, 50, vec![(10, 40)]),
+            (10, 50, vec![]),
+            (50, 60, vec![(10, 50)]),
+            (5, 9, vec![(10, 50)]),
+            (20, 20, vec![]),
+        ] {
+            let mut held = BTreeMap::from([(10, 50)]);
+            super::placeholder_part_freed(&mut held, at, end);
+            assert_eq!(parts(&held), left, "{at} to {end}");
+        }
+        // The same of real placeholders, as the title's `VirtualFree` tells of them. With the
+        // switch unset only the beginning is forgotten, and all of the reservation with it.
+        let p = placeholder(4);
+        super::title_placeholder_reserved(p, 4 * BLOCK);
+        let known = |block: usize| super::reserved_placeholder(p / BLOCK + block);
+        assert!((0..4).all(known));
+        title_memory_freed(p + 2 * BLOCK, 0);
+        let exact = crate::asked_for!("VICTORY_PLACEHOLDER_PARTS");
+        assert_eq!((0..4).map(known).collect::<Vec<_>>(), [true, true, !exact, true]);
+        // SAFETY: the part told of, then our other placeholders.
+        unsafe { VirtualFree((p + 2 * BLOCK) as *mut _, 0, MEM_RELEASE) };
+        title_memory_freed(p, 0);
+        assert_eq!((0..4).map(known).collect::<Vec<_>>(), [false, exact, false, exact]);
+        for block in [0, 1, 3] {
+            super::title_memory_freed(p + block * BLOCK, BLOCK);
+            // SAFETY: as above.
+            unsafe { VirtualFree((p + block * BLOCK) as *mut _, 0, MEM_RELEASE) };
+        }
+        assert!(!(0..4).any(known));
     }
 
     /// A refresh during a change of mapping guards nothing the runtime has
@@ -7017,9 +7089,17 @@ mod many_askers_tests {
             assert_eq!(view.Value as usize, to);
             super::title_memory_remapped(to, PAGE);
         };
+        // Whether the host tells placeholders itself: asked before it is told of this one, as
+        // the runtime tells of the title's. Where it does not (Wine), what was told is all there
+        // is, views in it too, and only blocks that hold nothing are ever asked about (`protect`).
+        let host_tells = super::placeholder(at / PAGE);
+        super::title_placeholder_reserved(at, BLOCKS * PAGE);
         map(1);
         map(5);
-        assert!(super::placeholder(at / PAGE) && super::placeholder(at / PAGE + 7) && !super::placeholder(at / PAGE + 5));
+        assert!(super::placeholder(at / PAGE) && super::placeholder(at / PAGE + 7));
+        assert!(!host_tells || !super::placeholder(at / PAGE + 5));
+        let empty = |block: usize| super::uncommitted_end(at / PAGE + block) > at / PAGE + block;
+        assert!(empty(0) && empty(7) && !empty(1) && !empty(5), "a view is never asked about");
         let end = at + BLOCKS * PAGE;
         let ask = |since: u64| -> (u64, Vec<usize>) {
             let (now, written) = writes(at, end, true).expect("a view");
@@ -7090,6 +7170,8 @@ mod many_askers_tests {
                 CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (BLOCKS * PAGE) as u32, std::ptr::null());
             (at, section as usize)
         };
+        // (As the runtime tells of the title's: see `holes_are_known_until_the_runtime_tells`.)
+        super::title_placeholder_reserved(at, BLOCKS * PAGE);
         let end = at + BLOCKS * PAGE;
         let (stop, by_bits) = (AtomicBool::new(false), AtomicUsize::new(0));
         let number = |written: &[(usize, u64)], block: usize| written.iter().find(|w| w.0 == at / PAGE + block).map_or(0, |w| w.1);
