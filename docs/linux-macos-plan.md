@@ -63,14 +63,19 @@ Found in the code while writing this plan (read, not run):
    first-start offers, the Ray Reconstruction files) and every F1 restart (save
    and restart, preload shaders, clear shader cache, import save) runs Windows
    PowerShell (`apps/victory/src/play.rs`, `crates/victory-gpu/src/host/menu.rs`).
-   A restart without a shell already exists: `relaunch()` and
+   Proton has a `powershell.exe`, but it is Wine's stub: told to `exit 7` it
+   does nothing and answers 0 (tried on 2026-11-29 with Experimental
+   11.0-20261123b; `cmd.exe /c "exit 7"` answered 7). The layer finds the file,
+   so under Proton a download looks done, and a restart looks started and the
+   running game then ends itself. No exit status can tell. A restart without a shell already exists: `relaunch()` and
    `wait_for_previous()` in `crates/victory-hle/src/modules/lifecycle.rs`.
 3. The helper shaders the layer compiles at run time try the system's
    `D3DCompile` and then DXC (`crates/victory-gpu/src/hlsl.rs`; the fallback
    linux-proton.md calls "in a pull request of its own" has landed). Only
    `scripts/get-dxc.ps1` fetches DXC, and the four passes of the RTX-cores
    mode and the upscale fallback call `D3DCompile` alone (`rt_records.rs`,
-   `rt_leaves.rs`, `rt_decode.rs`, `rt_seal.rs`, `upscale_fallback.rs`).
+   `rt_leaves.rs`, `rt_decode.rs`, `rt_seal.rs`, `upscale_fallback.rs`). So does
+   the in-place probe (`inplace.rs`), which is opt-in.
 4. The pipeline library now passes an empty blob as null, which vkd3d-proton
    needs; whether that ends `no host pipeline library` under Proton is not
    yet known, and the error is still dropped when it fails
@@ -124,8 +129,10 @@ mean our own PE loader and exception handling, a calling convention changed
 on every one of those functions, and then those DLLs written again: Wine. Proton
 is also what brings DLSS, Reflex and frame generation to Linux (dxvk-nvapi).
 The crates that do not touch the host (`victory-core`, `victory-formats`,
-`victory-pe`, `victory-pipeline`, `xtask`) are the only parts a native build
-would get for free. This is revisited only if Phase 4 finds a cost that
+`victory-pe`, `victory-pipeline`, `victory-shader` without its host feature,
+`xtask`) are what a native build would get: they build on Linux today, and
+their tests pass there but for four in `victory-pe` that read their own
+binary as a PE image (tried on 2026-11-29). This is revisited only if Phase 4 finds a cost that
 cannot be fixed inside Wine or in how the layer uses it.
 
 **D2. What changes for Wine changes behind switches, and Windows does not
@@ -202,11 +209,12 @@ faster" is not a result here either.
 
 | PC | What it can check | What it cannot |
 |---|---|---|
-| The development laptop: Ryzen AI 9 365 (4 Zen 5 and 6 Zen 5c cores), 32 GB, GeForce RTX 5070 Laptop GPU with 8 GB (driver 620.70.06) and Radeon 880M (RADV, Mesa 27.0-devel, 5.2 GiB of device memory), Nobara 44, kernel 7.3.4, KDE Plasma on Wayland, gamescope 3.16, umu 1.4.4, Proton 10, 11, Hotfix and Experimental | the NVIDIA path including frame generation up to 6x (an RTX 50 card); 8 GB of card memory as the hard case; a laptop's PRIME offload (the panel hangs off the AMD part, so every frame crosses the bus to reach it); the AMD path on RADV, on a card that shares system memory | HDR (its 2560x1440 240 Hz panel reports HDR incapable); a real ultrawide; a desktop card; the cost of the console-only instructions (its Zen 5 has `clzero`, `rdpru`, `mwaitx` and SSE4a, so nothing is emulated) |
+| The development laptop: Ryzen AI 9 365 (4 Zen 5 and 6 Zen 5c cores), 32 GB, GeForce RTX 5070 Laptop GPU with 8 GB (driver 620.70.06) and Radeon 880M (RADV, Mesa 27.0-devel, 10.45 GiB of device memory), Nobara 44, kernel 7.3.4, KDE Plasma on Wayland, gamescope 3.16, umu 1.4.4, Proton 10, 11, Hotfix and Experimental | the NVIDIA path including frame generation up to 6x (an RTX 50 card); 8 GB of card memory as the hard case; a laptop's PRIME offload (the panel hangs off the AMD part, so every frame crosses the bus to reach it); the AMD path on RADV, on a card that shares system memory | HDR (its 2560x1440 240 Hz panel reports HDR incapable); a real ultrawide; a desktop card; the cost of the console-only instructions (its Zen 5 has `clzero`, `rdpru`, `mwaitx` and SSE4a, so nothing is emulated) |
 | The PCs in linux-proton.md: RTX 4090 on Arch with an i9-14900KF; RTX 3080 and 5080 on CachyOS; an RTX 3080 Ti; RTX 4060 Laptop with 16 GiB | second-PC checks (L5); RTX 30 and 40 behaviour; 16 GiB hosts; an Intel processor | |
 | Still needed | an HDR monitor; a 32:9 or 21:9 monitor; a discrete AMD card; an Apple silicon Mac (M3 or later, 32 GB or more of unified memory to start) | |
 
-The laptop has no Rust toolchain yet (Phase 0).
+The laptop has had the Rust toolchain, `cargo-xwin` and the hook since
+2026-11-29 (Phase 0).
 
 ## Phases at a glance
 
@@ -239,8 +247,8 @@ neither the title nor Phase 3 and can be run as soon as Phase 0 is done.
 1. Phase 0 on the development laptop: rustup and `cargo-xwin`, a release
    build, `victory.exe config` under `umu-run`, the hooks.
 2. The checks that need no game files, early, because they answer open
-   questions cheaply: `victory upscaler-check --device`, `--present` and
-   `--validate-framegen` on the laptop's RTX 50 card, for DLSS and for frame
+   questions cheaply: `victory upscaler-check --device` and
+   `--validate-framegen --combined` on the laptop's RTX 50 card, for DLSS and for frame
    generation above 2x under Proton.
 3. Before writing anything for Linux, read what other forks already did
    (`docs/upstream-pull-requests.md`, the Linux fork that made the Wine server
@@ -255,10 +263,16 @@ neither the title nor Phase 3 and can be run as soon as Phase 0 is done.
 **Goal.** Anyone can build, test and run the Windows build from Linux, and
 every run says what it ran on.
 
-**Today.** `cargo-xwin` builds `victory.exe` (linux-proton.md). The
-development laptop has no Rust toolchain; clang, clang-cl, lld and lld-link
-are installed. CI runs on `windows-latest` only. The pre-commit hook is not
-installed in this clone (`core.hooksPath` is unset). `.env` was not ignored
+**Today.** On 2026-11-29 the development laptop built `victory.exe` with
+`cargo-xwin` in 66 s, and `config` and `shader-model` ran under Proton (shader
+model 6.9 on the RTX 5070, 6.8 on the Radeon 880M; the start asks for 6.6). It
+needs LLVM's `llvm-ar` and `llvm-lib` beside clang and lld. Upstream's CI was
+red on each of the last 14 pushes to its `main`: clippy fails, and the tests
+after it are skipped, so "the Windows job is the gate" does not hold yet.
+Behind that, three BC7 tests failed on every system, because the tests' own
+reading of the tables was not changed with the decoder's. The hook was
+committed without its executable bit, so on Linux and macOS git ignored it
+while `install-hooks` reported success. CI runs on `windows-latest` only. `.env` was not ignored
 until 2026-11-29; it is now, and the token in it was never committed.
 
 **Work.**
@@ -268,12 +282,15 @@ until 2026-11-29; it is now, and the token in it was never committed.
 2. `cargo xtask install-hooks` in every clone that commits.
 3. A Linux job in `.github/workflows/ci.yml` beside the Windows one:
    `cargo xwin clippy` with both feature sets, and `cargo xwin test`, which
-   runs the test binaries under Wine. The Windows job stays the gate. The Wine
-   job starts as information; every test that fails only under Wine is fixed
-   or named with its reason. One is known to need care: a test in
-   `crates/victory-gpu/src/ambient.rs` expects a WARP adapter and panics
-   without one, which Wine may answer with the hardware adapter or not at
-   all; it should return early as the other GPU tests do.
+   runs the test binaries under Wine. The Windows job becomes the gate once it
+   is green. The Wine job starts as information; every test that fails only
+   under Wine is fixed or named with its reason. On 2026-11-29, 90 failed under
+   Wine 11.22 without a display: about 50 in `victory-shader` panic without a
+   shader model 6.6 device where they should return early; the RTX-cores
+   passes do not compile; four in `watch.rs` (below); two need a window.
+   The four in `watch.rs` fail under Proton too, on how Wine answers for
+   placeholders. They are about what the layer believes the title wrote, so
+   they come before any speed work (Phase 4).
 4. The run record, made by the launcher (Phase 1) into the log folder before
    the start: distribution, kernel, driver, Mesa, the Proton build and its
    bundled versions (`files/lib/wine/*/version`), the card it will render on,
@@ -309,7 +326,8 @@ scripts add switches of their own, among them `VICTORY_PIPELINE_SAMPLER_TABLE=1`
 and the pipelines-from-pieces set. The first start of a new build runs
 `victory preload` before the title; the warm-up restart is opt-in now
 (`VICTORY_WARMUP_RESTART`). Every download and every F1 restart runs Windows
-PowerShell, which a Proton prefix does not have, and the Steam stub
+PowerShell, which under Proton is a stub that does nothing and reports
+success (item 2 above), and the Steam stub
 (`scripts/play-steam.rs`) starts it too. Without a terminal the download offers
 are skipped. Runs so far were started by hand, with a dozen variables.
 
@@ -326,7 +344,8 @@ are skipped. Runs so far were started by hand, with a dozen variables.
      `VKD3D_CONFIG=no_descriptor_heap` while the bundled vkd3d-proton uses
      the descriptor heap extension by default, NVIDIA's disk cache
      (`__GL_SHADER_DISK_CACHE*`, a size under 4 GiB), a writable
-     `VKD3D_SHADER_CACHE_PATH`, `VICTORY_FULLSCREEN=1`; the gamescope WSI
+     `VKD3D_SHADER_CACHE_PATH`, `VICTORY_FULLSCREEN=1`,
+     `VICTORY_DXC_HLSL_2018=1` (Phase 2); the gamescope WSI
      layer when it runs inside gamescope; the card by name on a PRIME laptop;
    - Proton's log off unless asked for, and filtered when on (a full one
      reached 290 MB in one short run);
@@ -398,15 +417,19 @@ set.
    one cache path for each process, or vkd3d-proton's cache off in those
    processes (what is kept is the driver's). Measure which keeps more.
 4. DXC in the prefix (the script of Phase 1, found through `VICTORY_DXC` or
-   beside `victory.exe`), and the same DXC fallback for the four RTX-cores
-   passes and the upscale fallback, which call `D3DCompile` alone today.
+   beside `victory.exe`), with `VICTORY_DXC_HLSL_2018=1`: DXC alone is not
+   enough, since its HLSL 2021 refuses the two-plane composer that Wine's
+   compiler also refuses. Then the same fallback for the four RTX-cores
+   passes, the upscale fallback and the in-place probe, which call
+   `D3DCompile` alone today; Wine's lacks `RWByteAddressBuffer`'s `Load` and
+   interlocked methods, so those four do not compile under it at all.
 
 **Validation.**
 
 - L1: the GPU tests of `victory-shader` and `victory-gpu` (wave64 and folded
   waves, waterfall loops, mesh shaders, inline ray tracing, the compose pass)
-  run under Proton on the laptop, on each of its cards. On CI they return
-  early without a device; here they push the translator's output through
+  run under Proton on the laptop, on each of its cards. Many panic without
+  a device where they should return early; here they push the translator's output through
   dxil-spirv and the drivers without any game file.
 - L1: `victory translate` over the dump under Proton translates and refuses the
   same numbers as a Windows run of the same commit; the translator does not
@@ -447,6 +470,11 @@ paged hard; file backing for the physical pages is opt-in
 and `.dmp` beside `victory.exe` and appends to `crashes.log`, through a
 vectored handler, `RtlVirtualUnwind` and `MiniDumpWriteDump`; how well Wine's
 `dbghelp` writes a minidump is not known.
+
+On 2026-11-29, under Proton, 78 of `victory-loader`'s 79 tests passed;
+`concurrent_crash_records_stay_together` failed, so records of threads that
+crash together are mixed there. Upstream's `VICTORY_AUTOPILOT` presses through
+the waiting screens, so the soak can run with nobody at the PC.
 
 **Work.**
 
@@ -589,7 +617,7 @@ D3D12 path works "out of the box"). In the MFG Unlocker check on an RTX 3080,
 Streamline turned low latency on under Proton. Not tried in the title. There
 are no Windows numbers for it (docs/dlss.md).
 
-**Validation.** L1: `VICTORY_REFLEX=on upscaler-check --present` ends with a
+**Validation.** L1: `VICTORY_REFLEX=on upscaler-check --device --present` ends with a
 `Reflex state:` line in which every frame begun had an input sample
 (docs/dlss.md). L3, with `DXVK_NVAPI_LOG_LEVEL=info` for the check: `Reflex
 options set ... code=0` and the ten-second `Reflex state: low latency
@@ -623,9 +651,20 @@ Proton unless a newer Proton changes that. On the laptop, the pacing of
 generated frames on the internal panel (through the other card) against an
 external display.
 
-**Validation.** L1: `upscaler-check --present` reports `180 presents, 180 with
-it on, 360 frames shown by it ... status 0x0` at 2x; `--validate-framegen`
-(with `--combined` and `--lifecycle`) does not print `FG validation FAILED`; for
+**Measured on the laptop, 2026-11-29** (Proton Experimental 11.0-20261123b, no
+title, no `Xid`). `--validate-framegen` passed at 2x steady, after off and on,
+a resize and a new swap chain. With `--combined`, DLSS feeding frame
+generation as in the title, it showed no generated frame until the two-plane
+composer compiled (DXC beside `victory.exe` and `VICTORY_DXC_HLSL_2018=1`);
+then it passed at 2x and 4x. At 6x the SDK counts every frame and DXGI does not
+(406 of the 660 the SDK claims), so `--device --present`, which asks the SDK
+alone, passes at 6x and proves nothing there. Whether the panel's 240 Hz is
+what stops it is not known. `NvAPI_D3D_SetReflexSync` fails in dxvk-nvapi
+(-3, not implemented), and Streamline logs `setReflexTiming failed`; what that
+does to pacing is not known.
+
+**Validation.** L1: `--validate-framegen --combined` at each multiple, with
+DXGI's own count agreeing (`--device --present` alone is not enough); for
 FSR 3, `VICTORY_FSR_FRAMEGEN=1` with `VICTORY_FIDELITYFX_DIR` and `--device
 --present`. L3: each second `N presents with it on, 0 off, kN frames shown by
 it (status 0x0)` for the multiple k chosen, and the top-left `FPS: ... FG: ...`
@@ -650,14 +689,23 @@ Vulkan's acceleration structures and ray query. Its four helper passes call
 `D3DCompile` alone (item 3 above). On Linux: not tried; the 16 GiB laptop's
 runs had the structure builder off.
 
-**Work.** Phase 2's DXC fallback for the four passes first. The emulated mode
+On 2026-11-29 the GPU tests of `victory-shader` ran under Proton on the
+laptop's RTX 5070: 235 of 627 passed and 7 failed (5 of them hardware or
+driven walks), then four ray query tests stood with the card at 100 % until
+they were stopped after more than five minutes. No `Xid`. Whether one of them
+hangs alone, or only beside others, is not known. Since test 14 the README's
+modes are native (7) and native with the card's triangle (2); its numbers
+replace those above when this phase starts.
+
+**Work.** The tests that hang, one at a time, with a time limit, before any ray
+tracing in the title. Phase 2's DXC fallback for the four passes. The emulated mode
 (compute only), then the RTX cores. Whether this vkd3d-proton needs a
 `VKD3D_CONFIG` word for them is checked and written down. The ray tracing
 structures' memory on 8 GB.
 
 **Validation.** L1: the inline ray tracing GPU tests
-(`crates/victory-shader`'s hardware-walk tests, which return early without a
-card that traces inline) run under Proton on the laptop's NVIDIA card. L3:
+(`crates/victory-shader`'s hardware-walk tests, on a card that traces
+inline) run under Proton on the laptop's NVIDIA card. L3:
 `all seven of the title's builder calls go through ours` and the ten-second
 `ray tracing (VICTORY_RT_NATIVE), over N frames` line; with the RTX cores,
 `host ray tracing: tier T, hardware walks B`; `VICTORY_BVH_STATS=1` gives the
@@ -736,7 +784,7 @@ monitor.
 
 **Work.** Both routes on one HDR monitor. Frame generation with HDR on.
 
-**Validation.** L1: `VICTORY_HDR=1 upscaler-check --present` ends with
+**Validation.** L1: `VICTORY_HDR=1 upscaler-check --device --present` ends with
 `(HDR10 back buffer)` on the HDR monitor, and with `(HDR10 was asked but the
 output is SDR)` on the laptop's panel. L3: `HDR10 on` and `swap chain set to
 HDR10 (G2084, P2020)` in the log, `hdr10=true` in frame generation's lines;
@@ -763,7 +811,7 @@ forms of some float operations, AMD and NVIDIA may dispatch up to 2^20 groups
 indirectly where others are held to 65,535, and Intel gets the mesh "rest"
 pipeline. The title is told it runs on a console's shared memory whatever the
 host is; on the host side, room for textures follows the budget of the card's
-own memory, which RADV gives the 880M as 5.2 GiB.
+own memory, which RADV gives the 880M as 10.45 GiB.
 
 **Work.** The Linux launcher's AMD and Intel mode, doing what `LaunchAMD.bat`
 does to the options and to F1's saved rows. RADV first, on the laptop's
@@ -975,7 +1023,7 @@ two macOS releases, with Rosetta's state on each written down.
 |---|---|
 | A vkd3d-proton or NVIDIA change brings a fault back or a new one (three so far came and went with the version) | D3: one recorded Proton build; a new one passes Phase 3's soak before the launcher takes it; small cases and reports upstream |
 | Wine's memory calls and faults keep the frame rate under Windows' on scenes limited by the processor | Phase 4 measures first; the existing view switches, then changes in the layer under Wine; the remaining gap named with its Wine change |
-| Everything that fetches or restarts goes through PowerShell | Phase 1: scripts for every fetch, `relaunch()` for the restarts |
+| Everything that fetches or restarts goes through PowerShell, and Proton's stub of it reports success | Phase 1: scripts for every fetch, with the files themselves checked and never the exit status; `relaunch()` for the restarts |
 | A helper shader that does not compile under Wine turns a part of the picture off without stopping anything | Phase 2: DXC in the prefix, the fallback for every helper, and the check that none is off |
 | 8 GB cards: NVIDIA's Linux driver does not spill to system RAM | budgets by card size (Phase 3); the Series S profile as the fallback; frame generation's room checked (Phase 7) |
 | Out of memory under Wine ends the run without a report | the launcher reads the kernel's line (Phase 3) |
@@ -994,8 +1042,8 @@ two macOS releases, with Rosetta's state on each written down.
   that the write watch uses the kernel's tracking, and what the view switches
   change (Phase 4).
 - What the `clzero` loops cost under Wine on an Intel processor (Phase 4).
-- Whether multi frame generation above 2x works under Proton on an RTX 50 card
-  (Phase 7).
+- Why DXGI counts fewer frames than the SDK at 6x on the laptop, and whether
+  its 240 Hz panel is the cause (Phase 7; 2x and 4x passed).
 - What the layer's HDR test sees under DXVK's DXGI on each route (Phase 11).
 - Whether D3DMetal takes the layer's own DXIL, reports shader model 6.6 with
   directly indexed heaps, 32-lane waves and mesh shaders, and whether its DLSS

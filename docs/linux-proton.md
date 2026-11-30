@@ -17,7 +17,9 @@ title is stable or playable under Proton.
 ## Building on Linux
 
 The pinned toolchain targets MSVC. With `clang`, `lld` and
-[cargo-xwin](https://github.com/rust-cross/cargo-xwin) installed:
+[cargo-xwin](https://github.com/rust-cross/cargo-xwin) installed, and LLVM's
+own tools (`llvm-ar`, `llvm-lib`: the `llvm` package, or rustup's `llvm-tools`
+component under those names):
 
 ```sh
 cargo install --locked cargo-xwin
@@ -160,8 +162,8 @@ these shaders.
 
 ## DLSS Super Resolution (checked without the title)
 
-`Get-NVIDIA-DLSS.cmd` and the built-in download run Windows PowerShell, which
-a Proton prefix does not have. `scripts/get-nvidia-dlss.sh` does the same on
+`Get-NVIDIA-DLSS.cmd` and the built-in download run Windows PowerShell, of which
+Proton has only Wine's stub: it does nothing and reports success. `scripts/get-nvidia-dlss.sh` does the same on
 Linux (curl and python3): it fetches NVIDIA's Streamline release from NVIDIA's
 GitHub and puts the eight files and NVIDIA's licences where `victory.exe`
 looks, `%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64` in the prefix.
