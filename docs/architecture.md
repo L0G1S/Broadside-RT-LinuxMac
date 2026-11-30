@@ -172,6 +172,17 @@ total at once:
    making the ray tracing structures' memory (about 1.6 GB of commit
    each) that they never use.
 
+   `VICTORY_WARM_JOBS=<n>` (unset by default) lets the warm start at most
+   n processes, and gives the library's step and the large pipelines at
+   most n threads each; with `victory warm --jobs` the smaller of the two
+   counts, and 0 or a text that is no number changes nothing. Each of the
+   warm's processes makes a device on the card, two thirds of the cores
+   are 13 of them on a PC of 20 threads, and `precompile --jobs` limits
+   the translation only. The limit holds for each place by itself: with a
+   ray tracing switch set the large pipelines are made in the
+   precompile's own process beside the warm's. Its count is tested as a
+   function; what it does to a real precompile has not been run yet.
+
 Offline and run time share the code that decides what is stored: a
 translation goes through `shader_cache::looked_up`, the function behind
 `host_shader` (the run) and `precompile` (the tool), and a pipeline
