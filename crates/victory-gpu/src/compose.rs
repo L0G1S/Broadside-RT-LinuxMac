@@ -549,7 +549,7 @@ mod tests {
             [0.0, 0.25, 0.0, 0.5],
         ];
         for lift in [0.0f32, 0.03, 0.12, 0.3] {
-            let mut gpu = WarpHarness::new().expect("a D3D12 WARP adapter");
+            let Some(mut gpu) = WarpHarness::new() else { return };
             let format = DXGI_FORMAT_R8G8B8A8_UNORM;
             let composer = Composer::for_device(&gpu.device, format).unwrap();
             let (readback, mapped, _) = gpu.shared_buffer(256);

@@ -42,7 +42,7 @@ pub(crate) fn compile_compute_by(
                 "{name}: the system's HLSL compiler refused it ({}); trying DXC",
                 messages.trim()
             );
-            match dxc_compile(name, source) {
+            match dxc_fallback(name, source, "main", "cs_6_0") {
                 Ok(code) => {
                     tracing::info!("{name}: compiled by DXC");
                     Ok((code, Compiler::Dxc))
@@ -68,7 +68,7 @@ pub(crate) fn compile_for(name: &str, source: &str, entry: &str, target: &str) -
         Err((e, messages)) => {
             tracing::info!(error = %e, "{name} ({entry}, {target}): the system's HLSL compiler refused it ({}); trying DXC", messages.trim());
             let six = target.replacen("_5_1", "_6_0", 1).replacen("_5_0", "_6_0", 1);
-            match dxc_compile_for(name, source, entry, &six) {
+            match dxc_fallback(name, source, entry, &six) {
                 Ok(code) => {
                     tracing::info!("{name} ({entry}): compiled by DXC as {six}");
                     Ok(code)
@@ -243,8 +243,22 @@ fn dxc_library() -> windows::core::Result<windows::Win32::Foundation::HMODULE> {
 
 /// Compiles compute shader `source` with DXC as `cs_6_0` (see
 /// [`dxc_library`]); `name` labels its messages.
+#[cfg(test)]
 pub(crate) fn dxc_compile(name: &str, source: &str) -> windows::core::Result<Vec<u8>> {
     dxc_compile_for(name, source, "main", "cs_6_0")
+}
+
+/// DXC on a helper the system's compiler refused. With `VICTORY_DXC_HLSL_2018=1`
+/// (off unless asked for, read once) as HLSL 2018, the language the helpers are
+/// written in: DXC's own default, 2021, refuses a `?:` on a vector, which the
+/// two-plane composer has. Under Wine both compilers then refused it, no composer
+/// was made, and frame generation fed by DLSS showed no generated frame (an RTX
+/// 5070 Laptop under Proton, 2026-11-29, one build: `upscaler-check
+/// --validate-framegen --combined` passed 2 of 2 with it and failed 3 of 3
+/// without).
+fn dxc_fallback(name: &str, source: &str, entry: &str, target: &str) -> windows::core::Result<Vec<u8>> {
+    let language: &[&str] = if crate::asked_for!("VICTORY_DXC_HLSL_2018") { &["-HV", "2018"] } else { &[] };
+    dxc_compile_with(name, source, entry, target, "-O3", language)
 }
 
 /// [`dxc_compile`] of function `entry` for `target` (a 6.x target).
