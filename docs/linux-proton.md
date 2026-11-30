@@ -725,7 +725,7 @@ renders has a screen on it. The last two read `/sys/class/drm` and run no
 program on the card. The new ones only warn, and the 8 GB figures in them are
 guesses, as the script's comments say. The tests give `/proc`, `/sys` and
 `/dev` as constructed folders (`PLAY_PROTON_ROOT`, for tests only). One run on
-the 8 GB laptop, 2026-11-30 at 09:40, read the NVIDIA card's `HDMI-A-1` as
+the development laptop, 2026-11-30 at 09:40, read the NVIDIA card's `HDMI-A-1` as
 disconnected.
 
 **`--amd`** is the counterpart of `LaunchAMD.bat`, for a PC whose card is an
