@@ -553,6 +553,32 @@ from 60 s after the first of them with 500 draws or more. Each run differs from
 the others in more than one thing and was not at the same place as they were, so
 none of these is a measured effect of one change.)
 
+**A fifth start (2026-11-30), the first of the orderly end on a card.** A release
+build of the tree with `VICTORY_ORDERLY_END` and the launcher's restart in it,
+through `scripts/play-proton.sh` with run 4's settings, `--close-on-fault` and
+`--minutes 10`, in run 4's prefix with the driver's cache warm; on the laptop's
+own panel, which hangs on the AMD card (nothing was connected to the NVIDIA
+card's port), as no run before it. The user closed its window after 2 min 50 s.
+The end went through the closing (`host/quiesce.rs`): every step was done, 14 ms
+in all. Each lock and each wait took under a millisecond, the fences on the
+drawing queue and on the relay's copy queue under a millisecond, the fence on
+the card-awake queue 14 ms; no pipeline creation was in flight. The result was
+"drained", the process ended, and the launcher ended with status 0 and started
+nothing again, since no restart had been asked for. No line of the card in the
+kernel's log, no error in the layer's, the card back at 66 MB, the dump's files
+as before.
+
+What that one end does not show: a restart from the F1 menu (the menu was not
+opened), an end by the launcher's time limit, an end with compiles in flight,
+and whether the limits (2 s, 10 s and 2 s, guesses) are right, since nothing
+waited. Seen besides: the first frame 11 s after the start; the menus at 1 to
+9 ms a frame; the world at 190 to 400 ms a frame at first and at 51 ms a minute
+and a half later; the card's own memory at 5.7 GB against the budget of 4,900 MB
+when it ended, as in run 4. This build translated the title's shaders again as
+it ran: an edit inside the test module of one translator file had changed the
+cache's build key, though no translation differs. The user: it ran well for the
+work done so far.
+
 - **The long frames were pipelines made for the first time.** Runs 1 and 3 had
   them, 960 and 912 at once, run 3 with 4 GB and more of RAM free throughout.
   Runs 2 and 4, whose pipelines the driver had kept from the run before, had no

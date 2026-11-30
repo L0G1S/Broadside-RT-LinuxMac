@@ -280,6 +280,10 @@ impl Worker {
             // not detile whole: zeros before the copy reads it.)
             job.staging.zero_if_unwritten();
         }
+        // On a queue of its own under none of the submission's locks: counted for the orderly
+        // end until the wait below is over, and not begun once that is closing the card
+        // (`crate::host::quiesce`, step 8; this thread, one of ours, then stands here).
+        let _beside = crate::host::quiesce::beside();
         // SAFETY: this worker's allocator and list, whose last submission has
         // run; the jobs hold what the list names until after the wait.
         unsafe {

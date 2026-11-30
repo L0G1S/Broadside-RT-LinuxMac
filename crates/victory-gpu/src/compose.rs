@@ -341,6 +341,8 @@ impl Composer {
                 std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
             };
             crate::pipeline::samplers::know_own(device, bytes(&vs));
+            // Counted for the orderly end, which waits for creations in flight (`crate::host::quiesce`).
+            let _creating = crate::host::quiesce::creating();
             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes(&vs))?;
             let code = |b: &ID3DBlob| D3D12_SHADER_BYTECODE {
                 pShaderBytecode: b.GetBufferPointer(),

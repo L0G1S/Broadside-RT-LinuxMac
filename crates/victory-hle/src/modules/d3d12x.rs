@@ -19,6 +19,8 @@ fn prepare_device() {
     victory_gpu::resource::use_many_page_mapper(super::xmem::map_aliases);
     #[cfg(windows)]
     victory_gpu::on_failure(host_gpu_failed);
+    #[cfg(windows)]
+    victory_gpu::on_end_asked(super::lifecycle::end_asked);
 }
 
 /// `D3D12XboxCreateDevice(adapter, parameters, iid, out)`.

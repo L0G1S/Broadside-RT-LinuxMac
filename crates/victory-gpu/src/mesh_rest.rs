@@ -130,6 +130,8 @@ fn make(device: &ID3D12Device) -> windows::core::Result<Rest> {
     // SAFETY: the blob's bytes live while it does.
     unsafe {
         let bytes = std::slice::from_raw_parts(vs.GetBufferPointer().cast::<u8>(), vs.GetBufferSize());
+        // Counted for the orderly end, which waits for creations in flight (`crate::host::quiesce`).
+        let _creating = crate::host::quiesce::creating();
         let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
         let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),

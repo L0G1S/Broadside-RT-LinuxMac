@@ -514,6 +514,10 @@ fn neutral() -> Option<&'static ID3D12Resource> {
                 };
                 list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
                 list.Close().ok()?;
+                // A queue of its own, once, under no lock the orderly end could take: counted
+                // until the wait below is over, and not begun once that is closing the card
+                // (`crate::host::quiesce`, its hole H7; the thread then stands here).
+                let _beside = crate::host::quiesce::beside();
                 let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
                 crate::host::before_send(&queue);
                 queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).ok()?)]);
