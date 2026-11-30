@@ -409,10 +409,7 @@ fn plan(items: &[Item]) -> (Vec<Item>, Vec<std::ops::Range<usize>>) {
 /// passes; [`record`] where the list's calls are translated.
 #[cfg(windows)]
 pub(crate) mod card {
-    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-    use windows::Win32::Graphics::Direct3D::ID3DBlob;
     use windows::Win32::Graphics::Direct3D12::*;
-    use windows::core::s;
 
     use super::super::card::uav_barrier;
     use super::{
@@ -496,45 +493,16 @@ void main(uint3 group : SV_GroupID) {
         device: &ID3D12Device,
     ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
         let source = source();
-        let mut code: Option<ID3DBlob> = None;
-        let mut errors: Option<ID3DBlob> = None;
-        // SAFETY: the source and names live through the call; out pointers ours.
-        let made = unsafe {
-            D3DCompile(
-                source.as_ptr().cast(),
-                source.len(),
-                s!("seal"),
-                None,
-                None,
-                s!("main"),
-                s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                Some(&mut errors),
-            )
-        };
-        if let Err(e) = made {
-            let said = errors.map_or_else(String::new, |errors| {
-                // SAFETY: the blob's own bytes.
-                let text = unsafe {
-                    std::slice::from_raw_parts(
-                        errors.GetBufferPointer().cast::<u8>(),
-                        errors.GetBufferSize(),
-                    )
-                };
-                String::from_utf8_lossy(text).into_owned()
-            });
-            return Err(format!("the seal's pass does not compile ({e}): {said}"));
-        }
-        let code = code.ok_or("the seal's pass compiled to nothing")?;
-        // SAFETY: the blob's own bytes, alive for the calls; the root
+        // The system's compiler first, DXC where it refuses (`crate::hlsl`; Wine's
+        // builtin one has no `Load4` or interlocked methods on a raw buffer). On
+        // Windows the system's compiler takes it, with the same entry, target and
+        // flags as before. Its messages are in the log.
+        let code = crate::hlsl::compile_compute("seal", &source)
+            .map_err(|e| format!("the seal's pass does not compile ({e})"))?;
+        // SAFETY: the code's own bytes, alive for the calls; the root
         // signature is inside the shader.
         unsafe {
-            let bytes = std::slice::from_raw_parts(
-                code.GetBufferPointer().cast::<u8>(),
-                code.GetBufferSize(),
-            );
+            let bytes = &code[..];
             let root: ID3D12RootSignature = device
                 .CreateRootSignature(0, bytes)
                 .map_err(|e| format!("the seal's root signature is not made ({e})"))?;
@@ -981,38 +949,11 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_pass_compiles() {
-        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-        use windows::Win32::Graphics::Direct3D::ID3DBlob;
-        use windows::core::s;
         let source = card::source();
-        let mut code: Option<ID3DBlob> = None;
-        let mut errors: Option<ID3DBlob> = None;
-        // SAFETY: the source and names live through the call; out pointers ours.
-        let made = unsafe {
-            D3DCompile(
-                source.as_ptr().cast(),
-                source.len(),
-                s!("seal"),
-                None,
-                None,
-                s!("main"),
-                s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                Some(&mut errors),
-            )
-        };
-        let said = errors.map_or_else(String::new, |e| {
-            // SAFETY: the blob's own bytes.
-            String::from_utf8_lossy(unsafe {
-                std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize())
-            })
-            .into_owned()
-        });
-        assert!(made.is_ok(), "{said}");
-        // SAFETY: a blob the compiler gave.
-        assert!(code.is_some_and(|c| unsafe { c.GetBufferSize() } > 0));
+        // The system's compiler, DXC where it refuses: what the pass itself does.
+        let code = crate::hlsl::compile_compute("seal", &source).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!code.is_empty());
+        assert!(crate::hlsl::parts(&code).any(|p| &p == b"RTS0"), "no root signature in the code");
     }
 
     /// The pass run on the card over constructed words (named slots, sealed

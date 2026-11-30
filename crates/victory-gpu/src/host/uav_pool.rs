@@ -98,10 +98,17 @@ pub(super) fn take_uav(host: &Host, size: u64) -> Option<ID3D12Resource> {
         UAV_SPARE_STATS[0].fetch_add(1, Ordering::Relaxed);
         UAV_SPARE_STATS[2].fetch_sub(1, Ordering::Relaxed);
         UAV_SPARE_STATS[3].fetch_sub(size, Ordering::Relaxed);
+        // `VICTORY_MEMORY_LINES`: out of the pool, to a list (the way in, with the one below).
+        crate::memory_lines::LIST_SCRATCH.made(size);
         return Some(buffer);
     }
     UAV_SPARE_STATS[1].fetch_add(1, Ordering::Relaxed);
-    host.uav_buffer(size)
+    let made = host.uav_buffer(size);
+    if made.is_some() {
+        // As above: made, to a list.
+        crate::memory_lines::LIST_SCRATCH.made(size);
+    }
+    made
 }
 
 /// Returns `COMMON`-state UAV buffers whose GPU work has completed to
@@ -110,6 +117,8 @@ pub(super) fn give_uavs(buffers: Vec<(ID3D12Resource, u64)>) {
     if buffers.is_empty() {
         return;
     }
+    // `VICTORY_MEMORY_LINES`: no list holds these any more, kept or freed below.
+    crate::memory_lines::LIST_SCRATCH.gone_many(buffers.iter().map(|(_, size)| *size));
     let pool_on = uav_pool();
     let limit = uav_spare_limit();
     let mut freed = Vec::new();
@@ -148,6 +157,8 @@ fn retire_uavs_at(buffers: Vec<(ID3D12Resource, u64)>, started: u64, finished: u
         return;
     }
     if !uav_pool() {
+        // `VICTORY_MEMORY_LINES`: let go here without passing `give_uavs`.
+        crate::memory_lines::LIST_SCRATCH.gone_many(buffers.iter().map(|(_, size)| *size));
         drop(buffers);
         return;
     }
