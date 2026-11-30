@@ -211,9 +211,9 @@ faster" is not a result here either.
 
 | PC | What it can check | What it cannot |
 |---|---|---|
-| The development laptop: Ryzen AI 9 365 (4 Zen 5 and 6 Zen 5c cores), 32 GB, GeForce RTX 5070 Laptop GPU with 8 GB (driver 620.70.06) and Radeon 880M (RADV, Mesa 27.0-devel, 10.45 GiB of device memory), Nobara 44, kernel 7.3.4, KDE Plasma on Wayland, gamescope 3.16, umu 1.4.4, Proton 10, 11, Hotfix and Experimental | the NVIDIA path including frame generation up to 6x (an RTX 50 card); 8 GB of card memory as the hard case; a laptop's PRIME offload (the panel hangs off the AMD part, so every frame crosses the bus to reach it); the AMD path on RADV, on a card that shares system memory | HDR (its 2560x1440 240 Hz panel reports HDR incapable); a real ultrawide; a desktop card; the cost of the console-only instructions (its Zen 5 has `clzero`, `rdpru`, `mwaitx` and SSE4a, so nothing is emulated) |
+| The development laptop: Ryzen AI 9 365 (4 Zen 5 and 6 Zen 5c cores), 32 GB, GeForce RTX 5070 Laptop GPU with 8 GB (driver 620.70.06) and Radeon 880M (RADV, Mesa 27.0-devel, 10.45 GiB of device memory), Nobara 44, kernel 7.3.4, KDE Plasma on Wayland, gamescope 3.16, umu 1.4.4, Proton 10, 11, Hotfix and Experimental | the NVIDIA path including frame generation up to 6x (an RTX 50 card); 8 GB of card memory as the hard case; a laptop's PRIME offload (the panel hangs off the AMD part, so every frame crosses the bus to reach it); the AMD path on RADV, on a card that shares system memory; a 21:9 monitor, 3440x1440 at 100 Hz on HDMI-A-1 of the NVIDIA card (HDR reported by KDE as supported, not yet tried) | HDR on its panel (2560x1440 240 Hz reports HDR incapable); a 32:9 monitor; a desktop card; the cost of the console-only instructions (its Zen 5 has `clzero`, `rdpru`, `mwaitx` and SSE4a, so nothing is emulated) |
 | The PCs in linux-proton.md: RTX 4090 on Arch with an i9-14900KF; RTX 3080 and 5080 on CachyOS; an RTX 3080 Ti; RTX 4060 Laptop with 16 GiB | second-PC checks (L5); RTX 30 and 40 behaviour; 16 GiB hosts; an Intel processor | |
-| Still needed | an HDR monitor; a 32:9 or 21:9 monitor; a discrete AMD card; an Apple silicon Mac (M3 or later, 32 GB or more of unified memory to start) | |
+| Still needed | a 32:9 monitor; a discrete AMD card; an Apple silicon Mac (M3 or later, 32 GB or more of unified memory to start) | |
 
 The laptop has had the Rust toolchain, `cargo-xwin` and the hook since
 2026-11-29 (Phase 0).
@@ -586,7 +586,8 @@ page-mapping copies), and `pool` or `1` adds the title's own mapping calls.
    Zen 5c and on a desktop's P and E cores).
 7. PRIME: what the copy to the panel on the other card costs (internal panel
    against an external display on a port of the NVIDIA card, where the laptop
-   has one).
+   has one). The comparison can be made between the laptop's panel and its
+   3440x1440 monitor, which hangs off the NVIDIA card's own port.
 
 **Validation.** L3 on matched scenes: the same save, the same settings, ten
 minutes, the layer's own counters. The target is the definition of stable
@@ -770,10 +771,12 @@ Reconstruction, 11.9 with Super Resolution), though older lines in the README
 and in docs/dlss.md say it never ran. Under Wine the window is fitted to the
 work area unless `VICTORY_FULLSCREEN=1`.
 
-**Work.** Without an ultrawide monitor: gamescope as the display at the wide
+**Work.** Without a 32:9 monitor: gamescope as the display at the wide
 size (for example `gamescope -w 5120 -h 1440 -W 2560 -H 720`, letterboxed on
 the laptop's panel), which also tests Wine's full screen at a size the desktop
-does not have. Then a real 32:9 and a real 21:9 monitor, with a tester.
+does not have. The laptop's external monitor, 3440x1440 on the NVIDIA card's
+port, can now serve for the 21:9 check; not yet tried. Then a real 32:9
+monitor, with a tester.
 
 **Validation.** L1: `VICTORY_DLSS_RR=1 upscaler-check --device --output
 5120x1440`. L3: `render sizes for [5120, 1440]` in the log (Quality at
@@ -799,9 +802,11 @@ Plasma's Wayland session, through Wine's Wayland driver in Proton-GE or
 proton-cachyos (`PROTON_ENABLE_WAYLAND=1`, `PROTON_ENABLE_HDR=1`); NVIDIA
 drivers before 595.58.03 also need the Vulkan HDR layer (`ENABLE_HDR_WSI=1`)
 by the Arch wiki. The laptop's panel cannot show HDR, so this needs an HDR
-monitor.
+monitor; the laptop's external one may be one (see Work).
 
-**Work.** Both routes on one HDR monitor. Frame generation with HDR on.
+**Work.** Both routes on one HDR monitor. The laptop's external monitor can
+now serve for HDR10 on the desktop route: KDE reports it as HDR capable, not
+yet tried. Frame generation with HDR on.
 
 **Validation.** L1: `VICTORY_HDR=1 upscaler-check --device --present` ends with
 `(HDR10 back buffer)` on the HDR monitor, and with `(HDR10 was asked but the
