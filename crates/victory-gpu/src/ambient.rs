@@ -702,6 +702,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
+            // Counted for the orderly end, which waits for creations in flight (`crate::host::quiesce`).
+            let _creating = crate::host::quiesce::creating();
             if root.is_none() {
                 root = Some(device.CreateRootSignature(0, &code)?);
             }
@@ -864,6 +866,7 @@ fn make_neutral(device: &ID3D12Device) -> windows::core::Result<NeutralPass> {
     let code = crate::host::compile(NEUTRAL_SOURCE, s!("neutral"), s!("cs_5_1"))?;
     // SAFETY: the shader contains its root signature; the code lives through creation.
     unsafe {
+        let _creating = crate::host::quiesce::creating();
         let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),

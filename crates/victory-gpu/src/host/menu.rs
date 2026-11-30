@@ -1743,6 +1743,8 @@ impl Menu {
         if !own_command {
             self.note = "RESTARTING: THE GAME ENDS IN A MOMENT".to_owned();
         }
+        // The ending thread adds the request's last lines and gives it its valid name.
+        super::quiesce::request_written(file);
         ask(then.why());
     }
 
@@ -2646,6 +2648,39 @@ mod tests {
         assert!(notes[0].contains("CANNOT END ITSELF") && notes[1].contains("NO RESTART ARGUMENTS"), "{notes:?}");
         assert!(notes.iter().all(|n| n.len() <= COLUMNS as usize && n.bytes().all(|c| glyph(c) != glyph(b'#'))), "{notes:?}");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "only the result");
+    }
+
+    /// The request this menu wrote is the one the ending thread completes
+    /// (`quiesce::complete_request`): its lines as they were, the two last ones behind them, and
+    /// the valid name. Before a restart was asked for there is nothing to complete, and no file.
+    #[test]
+    fn a_restart_by_file_is_completed_by_the_ending_thread() {
+        if let Some(result) = std::env::var_os(CHILD) {
+            let file = std::path::PathBuf::from(std::env::var_os("VICTORY_RESTART_FILE").unwrap());
+            let before = crate::host::quiesce::complete_request(true, std::time::Duration::ZERO);
+            let nothing_yet = !file.exists();
+            crate::host::on_end_asked(counted);
+            let mut menu = Menu::new();
+            menu.restart(Then::ClearShaders);
+            // in the ending thread's place
+            let after = crate::host::quiesce::complete_request(false, std::time::Duration::from_millis(321));
+            std::fs::write(result, format!("{before:?} {nothing_yet} {after:?}")).unwrap();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("restart request");
+        let status = child(
+            "host::menu::tests::a_restart_by_file_is_completed_by_the_ending_thread",
+            dir.path(),
+            &[("VICTORY_RESTART_FILE", &file), ("VICTORY_MENU_ARGV", std::path::Path::new("play\t--restarted"))],
+        );
+        assert!(status.success(), "the child ended with {status}");
+        assert_eq!(std::fs::read_to_string(dir.path().join("result.txt")).unwrap(), "Ok(false) true Ok(true)");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "victory restart 1\nthen clear-shaders\narg play\narg --restarted\ndrained no 321\nend\n"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "the request under its valid name and the result");
     }
 
     #[test]

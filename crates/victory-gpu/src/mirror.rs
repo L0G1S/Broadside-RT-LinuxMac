@@ -170,6 +170,8 @@ fn pass() -> Option<&'static Pass> {
             let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
             // SAFETY: the root signature is inside the pixel shader; plain creations and queries.
             unsafe {
+                // Counted for the orderly end, which waits for creations in flight (`crate::host::quiesce`).
+                let _creating = crate::host::quiesce::creating();
                 let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &ps[..])?;
                 let views: ID3D12DescriptorHeap = host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
@@ -230,6 +232,7 @@ impl Pass {
         formats[0] = format;
         // SAFETY: the description points at live data and never releases its pointer.
         unsafe {
+            let _creating = crate::host::quiesce::creating();
             let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&self.root),
                 VS: code(&self.vs[..]),

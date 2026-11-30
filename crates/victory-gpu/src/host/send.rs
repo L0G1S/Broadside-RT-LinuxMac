@@ -134,6 +134,8 @@ fn make_pass(device: &ID3D12Device) -> Option<Pass> {
     // SAFETY: the code lives through the calls; the root signature is
     // inside it.
     unsafe {
+        // Counted for the orderly end, which waits for creations in flight (`quiesce`).
+        let _creating = super::quiesce::creating();
         let root: ID3D12RootSignature = device.CreateRootSignature(0, &code).ok()?;
         let pso: ID3D12PipelineState = device
             .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {

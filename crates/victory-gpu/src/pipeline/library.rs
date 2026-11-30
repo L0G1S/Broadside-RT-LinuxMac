@@ -892,7 +892,11 @@ pub(crate) fn pipeline(
         };
         MADE.fetch_add(1, Ordering::Relaxed);
         let began = std::time::Instant::now();
-        let made = create();
+        let made = {
+            // (After the permit: see `creating`.)
+            let _creating = crate::host::quiesce::creating();
+            create()
+        };
         timed(BYPASS_CALL, began);
         return made;
     };
@@ -902,6 +906,9 @@ pub(crate) fn pipeline(
         (Err(windows::core::Error::new(windows::Win32::Foundation::E_INVALIDARG, "VICTORY_LIBRARY_LOADS=never")), none, none, false)
     } else {
         let loaded = {
+            // The driver's load, counted for the orderly end; entered before the library's own
+            // locks, so a thread that stands at the gate holds none of them.
+            let _creating = crate::host::quiesce::creating();
             let _turn = load_turn();
             let _all = one_call();
             let _one = same_name(name);
@@ -956,6 +963,11 @@ pub(crate) fn pipeline(
         let Some(_permit) = crate::compilemem::begin(name) else {
             return Err(crate::memguard::refusal());
         };
+        // The driver's compile, counted for the orderly end, which waits for those in flight
+        // and lets none begin (`crate::host::quiesce`, its hole H5). After the permit: a compile
+        // that waits for memory is not in flight, and one let through after the closing stands
+        // here and never starts.
+        let _creating = crate::host::quiesce::creating();
         let _call = call("make", name);
         let made_at = std::time::Instant::now();
         let pso = create()?;

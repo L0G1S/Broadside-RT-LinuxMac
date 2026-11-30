@@ -2812,6 +2812,8 @@ impl PlanePass {
         // SAFETY: the root signature is inside the pixel shader; the
         // description points at live data and never releases its pointer.
         unsafe {
+            // Counted for the orderly end, which waits for creations in flight (`quiesce`).
+            let _creating = quiesce::creating();
             let root: ID3D12RootSignature = device.CreateRootSignature(0, &ps[..])?;
             let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
@@ -7261,6 +7263,7 @@ mod panel;
 pub(crate) mod place;
 mod pacing;
 mod present_watch;
+pub mod quiesce;
 pub(crate) mod stage_times;
 mod recycle;
 
@@ -7861,6 +7864,7 @@ impl Host {
         // shader.
         unsafe {
             let bytes = code.as_slice();
+            let creating = quiesce::creating();
             let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
             let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
@@ -7880,6 +7884,7 @@ impl Host {
                 },
                 ..Default::default()
             })?;
+            drop(creating);
             #[cfg(feature = "diagnostics")]
             name(&pso, || crate::replay::play::COMPARE.into());
             #[cfg(feature = "diagnostics")]
@@ -18633,7 +18638,9 @@ pub fn log_defrag_counters() {
     let (dispatches, groups, indirect) = crate::draw::defrag_counts();
     let sites = victory_shader::emit::defrag_meet_sites();
     let (lds_reads, lds_writes) = victory_shader::emit::defrag_lds_sites();
-    let Some(host) = host() else {
+    // (An orderly end does not make a device to say that it has none: with
+    // `VICTORY_ORDERLY_END=1` only one that exists is asked; without it, as before.)
+    let Some(host) = (if quiesce::on() { host_made() } else { host() }) else {
         tracing::info!(
             dispatches,
             groups,
@@ -18667,6 +18674,12 @@ pub fn log_defrag_counters() {
 
 impl Host {
     fn read_defrag_counters(&self) -> Option<(u64, u64, u64)> {
+        // This list goes to the drawing queue under none of the submission's locks: counted for
+        // the orderly end, and not begun once that is closing the card (`quiesce`, its hole H2).
+        let Some(_beside) = quiesce::beside_unless_ending() else {
+            tracing::info!("the relocation counters are not read: the orderly end is closing the card");
+            return None;
+        };
         let slot = DEFRAG_COUNTER.lock().unwrap_or_else(|e| e.into_inner());
         let counter = slot.as_ref()?;
         if !counter.armed {
