@@ -67,6 +67,44 @@
 #     cleared. It is read here, only with --fetch, handed to the fetch scripts alone and never to the
 #     title's own environment, and said before the scripts are called.
 #
+# F1's restarts (SAVE AND RESTART, PRELOAD, CLEAR SHADERS, the save import) start PowerShell, which is a stub
+# under Proton: the game just ended. Here the launcher restarts it. At every start of the title (not --tool,
+# not --precompile) it passes two switches, after its own and before yours:
+#   --set VICTORY_ORDERLY_END=1                the title's every end goes through the layer's orderly end (a
+#                                              closed window, --minutes and --close-on-fault too, not only a restart)
+#   --set VICTORY_RESTART_FILE=Z:\...          where the menu writes its request for a restart, in place of
+#                                              starting PowerShell; the Windows path of the request below
+# --set goes over both as it does over the rest: --set VICTORY_ORDERLY_END=0 and --set VICTORY_RESTART_FILE=
+# (empty) turn them off, for a comparison. A restart file of your own is refused: the launcher could not read it.
+# The request is <cache>/restart/request-<12 hex of the prefix's path> ("restart request:" in --dry-run), a
+# folder of this launcher's own, neither the title's nor this repository. Before every start the file and its
+# <file>.asked are removed. The layer writes the request to <file>.asked and renames it to <file> as the last
+# act of its end, so a run that died in between asked for nothing. The lines are `victory restart 1`,
+# `then play|preload|clear-shaders`, one `arg <text>` for each argument (`\\`, `\n` and `\r` are escapes), `drained
+# yes|no <ms>` and `end`. When the program has ended and left a whole request, it is started again: the same
+# victory.exe, in the same environment and prefix, with the request's arguments, each decoded and handed over
+# as one argument of its own (never through a shell, eval or word splitting: spaces, quotes, $(...), a
+# backslash, a leading dash and an empty argument arrive as they were written). The request names no program,
+# adds no environment and changes no prefix. It is not started again, and a sentence says which case it was,
+# where the file is there but is not whole (only <file>.asked, no `end`, a version line or a `then` it does
+# not know, a first argument that is not `play`, a line it does not know), where the card was not drained
+# (`drained no`: until runs show how often that comes), the program's status is not 0, the kernel's log has a
+# stop sign (a card that faulted is not started on again; where the log cannot be read the same, as a fault
+# could not be seen), --close-on-fault or --minutes asked the window to close (that end was asked for here,
+# not by the menu), or there were more than 3 restarts in a row, each of a run shorter than 300 seconds (a
+# guess, against a title that asks for a restart at once every time). A run that left no request ends as
+# before and is told nothing. `then preload` is answered with a plain restart and a line that says so: the
+# preload starts the precompile's processes on the card, whose limit has not been tried there. `then
+# clear-shaders` is a plain restart and a line too: the shader caches are not cleared from here.
+# What belongs to one run and what to all of them: the run's record, the kernel's lines, the watcher (so
+# --close-on-fault and --minutes hold for the whole series: the time counts from the first start and is
+# not begun again at a restart) and --fetch (before the first start only) are one for all of them; each
+# start has its own systemd-inhibit and its own log, which the program writes. The record says each restart
+# and its arguments; the status is the last start's (3 where the kernel logged a stop sign in any).
+# The last line, "the run's record and log", is said once, after the last start, and means as before: the
+# record of everything started here and the folder of the logs. --tool and --precompile run once.
+# Never tried with a real title: a real program writing a real request under Proton.
+#
 # Differences from PLAY.cmd: nothing is asked, choices are not remembered, and what F1 saved is
 # left in its file (it goes over the options here, as it does for `victory play`; --set goes over
 # it). The title's folder is only read. A run is never ended by force from here: Ctrl+C and a closed
@@ -127,8 +165,9 @@
 # a critical notice; the run is left alone unless --close-on-fault is given. The reading ends with
 # the run and leaves no process behind.
 #
-# Ends with the program's own status (--check: see there), or with 3 where that was 0 and the kernel logged, during the
-# run, an Xid, a failed mapping of the card's memory or an out-of-memory kill: such a run has failed.
+# Ends with the program's own status (--check: see there; with restarts, the last start's), or with 3 where that was 0
+# and the kernel logged, during the run, an Xid, a failed mapping of the card's memory or an out-of-memory kill: such
+# a run has failed.
 set -euo pipefail
 
 die() { echo "play-proton: $*" >&2; exit 2; }
@@ -755,6 +794,18 @@ fi
 # layer's own use settled at 6.3 GB with no budget of ours, with 5900 MB and with 4900 MB, the card
 # was full each time, and with the smaller ones more textures waited.
 [[ -z $budget ]] || args+=(--set "VICTORY_VRAM_BUDGET_MB=$budget")
+# The restart switches (see the header), for the title's own start only: after everything here and before the
+# caller's --set, which goes over them. The request's folder is this launcher's own, in the cache, and its name
+# holds the prefix's path so that two launchers on two prefixes do not read one file.
+request= restart_dir=$cache/restart asked_mark=
+if ((${#tool[@]} == 0)) && [[ -z $precompile ]]; then
+    for s in "${sets[@]}"; do
+        [[ $s != VICTORY_RESTART_FILE=?* ]] || die "--set VICTORY_RESTART_FILE=<a file> is refused: the launcher could only read the request where it puts it itself (an empty value turns restarts off)"
+    done
+    request=$restart_dir/request-$(printf %s "$(realpath -m -- "$prefix")" | sha256sum | cut -c1-12)
+    asked_mark=$restart_dir/closed-$$
+    args+=(--set VICTORY_ORDERLY_END=1 --set "VICTORY_RESTART_FILE=$(winpath "$request")")
+fi
 for s in "${sets[@]}"; do args+=(--set "$s"); done
 
 if ((${#tool[@]})); then
@@ -891,6 +942,7 @@ if [[ -n $dry ]]; then
     for i in "${!env_names[@]}"; do printf 'env %s=%s\n' "${env_names[$i]}" "${env_values[$i]}"; done
     printf 'run %s\n' "${run[*]}"
     for a in "${program[@]}"; do printf 'arg %s\n' "$a"; done
+    [[ -z $request ]] || printf 'restart request: %s (the program is given %s)\n' "$request" "$(winpath "$request")"
     [[ -z $close_on_fault ]] || printf 'close on the first stop sign: asks once the window of a process that holds %s, new since the start\n' "${victory##*/}"
     [[ -z $minutes ]] || printf 'close after %s minutes: asks once the window of a process that holds %s, new since the start\n' "$minutes" "${victory##*/}"
     [[ -z $amd || ${#tool[@]} -gt 0 ]] || take_out_rows dry
@@ -910,6 +962,7 @@ while IFS= read -r n; do
 done < <(compgen -v VICTORY_ || true)
 ((!${#cleared[@]})) || warn "left out of this start, set in your shell: ${cleared[*]} (--set passes one on)"
 mkdir -p "$prefix" "$cache/nvidia" "$cache/vkd3d"
+[[ -z $request ]] || mkdir -p "$restart_dir"
 
 if [[ ! -d $pfx/drive_c ]]; then
     say "making the prefix (once)"
@@ -1040,6 +1093,8 @@ watch() {
         done < <(timeout 10 wmctrl -lp 2>/dev/null || true)
         if [[ -n $seen ]]; then
             asked=1
+            # the launcher reads this after a run: an end that was asked for here is no restart of the menu's
+            [[ -z $asked_mark ]] || : > "$asked_mark" 2>/dev/null || true
         elif [[ -z $noted ]]; then
             noted=1
             say "$why: no window of the title is there to ask yet; it is looked for again every $tick seconds"
@@ -1067,14 +1122,105 @@ if [[ -n $kernel_log || -n $minutes ]]; then
 else
     exec {gate}>/dev/null
 fi
-status=0
+
+# ---- a restart the menu asked for ----
+# What the run left is judged here, once it has ended (see the header for each case). `again <seconds the run
+# took>` returns 0 with argv set to the next start's program and arguments, or 1; where a request was there to
+# be judged and it is no restart, one sentence says why. A run that left none is told nothing.
+# (the sentence is kept in why_not and said after "ended with status", which waits for the watcher: what the
+# watcher says comes before it)
+why_not= restart_note=
+no_restart() { why_not="not starting again: $*"; return 1; }
+quick_restarts=0 quick_seconds=300 quick_limit=3 # guesses: restarts in a row of runs shorter than that, and how many are made
+# the text of one `arg` line as it was: \\ is a backslash, \n a line feed, \r a carriage return (REPLY)
+unescape() {
+    local rest=$1 out=
+    while [[ $rest == *\\* ]]; do
+        out+=${rest%%\\*}
+        rest=${rest#*\\}
+        case ${rest:0:1} in
+            n) out+=$'\n' ;;
+            r) out+=$'\r' ;;
+            \\) out+='\' ;;
+            *) return 1 ;;
+        esac
+        rest=${rest:1}
+    done
+    REPLY=$out$rest
+}
+again() {
+    local ran_for=$1 lines=() n i bad_now
+    req_args=() req_then= why_not= restart_note=
+    if [[ ! -f $request ]]; then
+        [[ ! -f $request.asked ]] || no_restart "only the request's .asked file is there, so the run died before its last act and asked for nothing"
+        return 1
+    fi
+    # a line cannot hold a NUL byte here: a file that has one is not a request
+    tr -d '\0' < "$request" | cmp -s - "$request" || no_restart "the request holds a NUL byte, which no request has" || return 1
+    mapfile -t lines < "$request"
+    n=${#lines[@]}
+    [[ ${lines[0]:-} == "victory restart 1" ]] || no_restart "the request's first line is not a version this launcher knows (it knows \"victory restart 1\")" || return 1
+    [[ ${lines[n - 1]} == end ]] || no_restart "the request has no end line as its last line" || return 1
+    [[ ${lines[1]:-} =~ ^then\ (play|preload|clear-shaders)$ ]] || no_restart "the request's second line is not a then this launcher knows (play, preload or clear-shaders)" || return 1
+    req_then=${BASH_REMATCH[1]}
+    i=2
+    while ((i < n)) && [[ ${lines[i]:0:4} == "arg " ]]; do
+        unescape "${lines[i]:4}" || no_restart "an argument line of the request holds an escape this launcher does not know" || return 1
+        req_args+=("$REPLY")
+        i=$((i + 1))
+    done
+    ((${#req_args[@]} > 0)) || no_restart "the request has no argument" || return 1
+    [[ ${req_args[0]} == play ]] || no_restart "the request's first argument is not play but $(printf %q "${req_args[0]}")" || return 1
+    [[ $i -eq $((n - 2)) && ${lines[i]} =~ ^drained\ (yes|no)\ ([0-9]+)$ ]] || no_restart "the request has a line this launcher does not know where its drained line should be" || return 1
+    if [[ ${BASH_REMATCH[1]} == no ]]; then
+        no_restart "the run ended without the card drained (drained no, ${BASH_REMATCH[2]} ms), and a start on a card that was not drained is not made until runs show how often that comes" || return 1
+    fi
+    ((status == 0)) || no_restart "the program ended with status $status, and only a status of 0 is started again" || return 1
+    [[ ! -e $asked_mark ]] || no_restart "--close-on-fault or --minutes asked the window to close: that end was asked for here, not by the menu" || return 1
+    if [[ -z $kernel_log ]]; then
+        no_restart "the kernel's log cannot be read, so a card that faulted could not be seen" || return 1
+    fi
+    bad_now=$(journalctl -k --since "$started" --no-pager --no-hostname -q 2>/dev/null | signs || true)
+    [[ -z $bad_now ]] || no_restart "the kernel's log has a stop sign since the first start ($bad_now): a card that faulted is not started on again" || return 1
+    if ((ran_for < quick_seconds)); then quick_restarts=$((quick_restarts + 1)); else quick_restarts=0; fi
+    ((quick_restarts <= quick_limit)) || no_restart "the title asked for a restart $quick_limit times in a row, each of a run of under $quick_seconds seconds, and a start more is not made (a limit that is a guess)" || return 1
+    case $req_then in
+        preload) restart_note="the menu asked for a preload: it is not made from here (its precompile's limit on the card has not been tried), so this is a plain restart" ;;
+        clear-shaders) restart_note="the menu asked for the shader caches to be cleared: they are not cleared from here, so this is a plain restart" ;;
+    esac
+    argv=("${program[0]}" "${req_args[@]}")
+}
+
 # {gate}>&- : the run must not hold the end of the pipe the watcher waits on, or it would not end
 # with the run where something of Wine's outlives it
-setsid --wait "${inhibit[@]}" "${run[@]}" "${program[@]}" {gate}>&- || status=$?
+starts=1
+argv=("${program[@]}")
+[[ -z $asked_mark ]] || rm -f -- "$asked_mark"
+while :; do
+    status=0
+    if [[ -n $request ]]; then rm -f -- "$request" "$request.asked"; fi
+    run_began=$(date +%s)
+    setsid --wait "${inhibit[@]}" "${run[@]}" "${argv[@]}" {gate}>&- || status=$?
+    [[ -n $request ]] || break
+    if again $(($(date +%s) - run_began)); then
+        say "ended with status $status"
+        [[ -z $restart_note ]] || say "$restart_note"
+        starts=$((starts + 1))
+        say "starting again (start $starts; its log goes to $logs)"
+        {
+            echo "restart $((starts - 1)) $(date '+%F %T'): the start before it ended with status $status; then $req_then"
+            for a in "${argv[@]}"; do echo "restart argument $(masked "$a")"; done
+        } >> "$record"
+    else
+        break
+    fi
+done
 trap - INT
 exec {gate}>&-
 [[ -z $watcher ]] || wait "$watcher" 2>/dev/null || true
 say "ended with status $status"
+[[ -z $why_not ]] || say "$why_not"
+[[ -z $asked_mark ]] || rm -f -- "$asked_mark"
 
 # ---- what the kernel said meanwhile ----
 # (signs, which reads it, is above: the run's own watcher uses it too)

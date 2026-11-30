@@ -28,24 +28,51 @@ PLAY = (REPO / "PLAY.cmd").read_text(encoding="ascii").replace("\r", "")
 BAT = (REPO / "LaunchAMD.bat").read_text(encoding="ascii").replace("\r", "")
 
 # What the Linux launcher passes and PLAY.cmd does not (or only in another way).
-LINUX_ONLY = {"VICTORY_DXC_HLSL_2018", "VICTORY_DXC", "VICTORY_VRAM_BUDGET_MB"}
+LINUX_ONLY = {"VICTORY_DXC_HLSL_2018", "VICTORY_DXC", "VICTORY_VRAM_BUDGET_MB", "VICTORY_ORDERLY_END", "VICTORY_RESTART_FILE"}
 
 UMU = r"""#!/usr/bin/env bash
 if [[ $1 == cmd.exe ]]; then mkdir -p "$WINEPREFIX/pfx/drive_c/users/steamuser"; exit 0; fi
 if [[ $1 == reg.exe ]]; then printf '%s\n' "$*" >> "$FAKE/reg"; exit 0; fi
 printf '%s\n' "$@" > "$FAKE/args"
 env > "$FAKE/env"
+# what each start was given, one argument after another each ended by a NUL byte, which no argument can hold
+n=$(( $(cat "$FAKE/runs" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE/runs"
+printf '%s\0' "$@" > "$FAKE/argv-$n"
+# a kernel line that comes with the start of one run only; and a run of its own length and status
+[[ ! -f $FAKE/sign-in-$n ]] || cp "$FAKE/sign-in-$n" "$FAKE/kernel-lines"
+sleep_for=${FAKE_SLEEP:-0}; [[ ! -f $FAKE/sleep-$n ]] || sleep_for=$(<"$FAKE/sleep-$n")
+status=${FAKE_STATUS:-0}; [[ ! -f $FAKE/status-$n ]] || status=$(<"$FAKE/status-$n")
 # the windows the title opens: lines of windows-opened, %OURS% becoming this process' own number (its
 # command line holds the program's file name, as Proton's process of a Windows program does)
 open_windows() { [[ ! -f $FAKE/windows-opened ]] || sed "s/%OURS%/$$/" "$FAKE/windows-opened" >> "$FAKE/windows"; }
 [[ -n ${FAKE_OPEN_AFTER:-} ]] || open_windows
-for ((i = 0; i < ${FAKE_SLEEP:-0} * 10; i++)); do
+for ((i = 0; i < sleep_for * 10; i++)); do
     [[ -z ${FAKE_OPEN_AFTER:-} || $i -ne $((FAKE_OPEN_AFTER * 10)) ]] || open_windows
     [[ -z ${FAKE_SIGN_AFTER:-} || $i -ne $((FAKE_SIGN_AFTER * 10)) ]] || cp "$FAKE/kernel-later" "$FAKE/kernel-lines"
     sleep 0.1
 done
+# What the layer does at the end of a restart, as far as the launcher relies on it: it finds the request's
+# name among its arguments (--set VICTORY_RESTART_FILE=<a Windows path>) and turns it into a path of this
+# PC by itself, as Wine does (a Linux path would be none: Z: is the root); writes the request's bytes, which a
+# test made (FAKE/request-N), to <file>.asked and, as its last act, renames it to <file> (not where the test
+# left FAKE/asked-only-N); and ends with a status of its own (a TerminateProcess(.., 0)).
+if [[ -f $FAKE/request-$n ]]; then
+    file= prev=
+    for a in "$@"; do [[ $prev == --set && $a == VICTORY_RESTART_FILE=* ]] && file=${a#*=}; prev=$a; done
+    if [[ $file == Z:\\* ]]; then
+        path=${file#Z:}; path=${path//\\//}
+        cp "$FAKE/request-$n" "$path.asked"
+        [[ -f $FAKE/asked-only-$n ]] || mv "$path.asked" "$path"
+    else
+        echo "$file" >> "$FAKE/no-windows-path"
+    fi
+fi
+# (FAKE_REQUEST_AT: a request written where the test says, for a start that was given no restart switches)
+[[ -z ${FAKE_REQUEST_AT:-} || ! -f $FAKE/request-$n ]] || cp "$FAKE/request-$n" "$FAKE_REQUEST_AT"
+# Wine's server stays behind the program for a while, holding its output
+[[ -z ${FAKE_LINGER:-} ]] || ( sleep "$FAKE_LINGER" & )
 echo done > "$FAKE/done"
-exit "${FAKE_STATUS:-0}"
+exit "$status"
 """
 
 
@@ -144,6 +171,17 @@ exit 99
 """
 
 GB = 1024 * 1024  # in kB
+
+
+def a_request(then="play", args=("play", "Z:\\a folder\\game.exe", "--restarted", "--res", "1440"),
+              drained="yes 12", end=True, version="victory restart 1"):
+    """The request's bytes as the layer writes them (host/menu.rs, `restart_request`, and the ending thread's
+    two last lines): LF-ended lines, an `arg <text>` for each argument with `\\`, LF and CR escaped, then
+    `drained yes|no <ms>` and `end`."""
+    def escaped(a):
+        return a.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
+    lines = [version, f"then {then}"] + ["arg " + escaped(a) for a in args] + [f"drained {drained}"]
+    return ("\n".join(lines) + "\n" + ("end\n" if end else "")).encode()
 
 
 def fast_list():
@@ -1879,6 +1917,324 @@ class PlayProton(unittest.TestCase):
             (Path(programs) / "kept").write_text("")
             self.links_to_all_but(f"{programs}:{programs}:/nonexistent/folder", ("left-out",), into)
             self.assertEqual(sorted(os.listdir(into)), ["kept", "points-nowhere"])
+
+    # ---- a restart the menu asked for: the launcher starts the program again ----
+
+    NOT_AGAIN = "play-proton: not starting again: "
+
+    def request_path(self):
+        """Where the launcher says it reads the request, from its own --dry-run."""
+        out = self.run_it(dry=True).stdout
+        return Path(re.search(r"^restart request: (\S+) \(the program is given (Z:\S+)\)$", out, re.M)[1])
+
+    def carried(self, *more):
+        """The arguments the layer hands on to a restart: `play`, the title, what it was given (--restarted, the
+        options) and each --set of the start, the launcher's two switches among them."""
+        win = "Z:" + str(self.request_path()).replace("/", "\\")
+        return ("play", "Z:\\a folder\\game.exe", "--restarted", "--res", "1440", "--set", "VICTORY_ORDERLY_END=1",
+                "--set", "VICTORY_RESTART_FILE=" + win) + more
+
+    def whole(self, **more):
+        """A whole request, as the layer writes it, with the arguments a restart carries."""
+        return a_request(**{"args": self.carried(), **more})
+
+    def ask(self, run, text=None, asked_only=False, **more):
+        """Run number `run` of the program leaves this request (a whole one where none is given)."""
+        (self.fake / f"request-{run}").write_bytes(self.whole(**more) if text is None else text)
+        if asked_only:
+            (self.fake / f"asked-only-{run}").write_text("")
+
+    def per_run(self, name, run, value):
+        (self.fake / f"{name}-{run}").write_text(str(value))
+
+    def starts(self):
+        f = self.fake / "runs"
+        return int(f.read_text()) if f.exists() else 0
+
+    def argv(self, run):
+        """What start number `run` was given, from the program's own list of its arguments."""
+        return (self.fake / f"argv-{run}").read_bytes().split(b"\0")[:-1]
+
+    def again(self, *options, **more):
+        """A run with the program leaving Wine's server behind it for a second."""
+        return self.run_it(*options, **{"FAKE_LINGER": "1", **more})
+
+    def nothing_more(self, r, why, starts=1):
+        self.assertEqual(self.starts(), starts, r.stdout)
+        self.assertEqual(r.stdout.count(self.NOT_AGAIN), 1, r.stdout)
+        self.assertIn(why, r.stdout.split(self.NOT_AGAIN)[1].splitlines()[0])
+        if starts == 1:
+            self.assertNotIn("starting again (start", r.stdout)
+        self.assertEqual(r.stdout.count("the run's record and log: "), 1)
+
+    def test_a_start_is_given_both_switches_and_the_requests_path_as_a_windows_path(self):
+        args, _, sets = self.dry()
+        path = self.request_path()
+        self.assertEqual(sets[-2:], ["VICTORY_ORDERLY_END=1", "VICTORY_RESTART_FILE=Z:" + str(path).replace("/", "\\")])
+        self.assertEqual(path.parent, Path(self.tmp.name) / ".cache/victory-proton/restart", "a folder of the launcher's own")
+        self.assertTrue(path.name.startswith("request-"))
+        for other in (self.game.parent, REPO):
+            self.assertFalse(str(path).startswith(str(other)), "not the title's folder, not the repository")
+        # and a start that is a run gives it to the program as that, never as a Linux path
+        self.assertEqual(self.run_it().returncode, 0)
+        given = [a for a in self.argv(1) if a.startswith(b"VICTORY_RESTART_FILE=")]
+        self.assertEqual(given, [b"VICTORY_RESTART_FILE=Z:" + str(path).replace("/", "\\").encode()])
+        self.assertTrue(path.parent.is_dir())
+
+    def test_the_request_is_per_prefix_and_goes_after_the_options_and_before_the_callers_sets(self):
+        _, _, sets = self.dry("--set", "VICTORY_X=1", "--speed", "4")
+        self.assertEqual([s.split("=")[0] for s in sets[-3:]], ["VICTORY_ORDERLY_END", "VICTORY_RESTART_FILE", "VICTORY_X"])
+        other = self.run_it("--prefix", str(Path(self.tmp.name) / "another"), dry=True).stdout
+        self.assertNotEqual(re.search(r"^restart request: (\S+)", other, re.M)[1], str(self.request_path()))
+
+    def test_a_restart_is_the_same_program_with_the_requests_arguments(self):
+        args = list(self.carried("--set", "VICTORY_X=a b"))
+        self.ask(1, a_request(args=args))
+        r = self.again(FAKE_LINGER="3")
+        self.assertEqual((r.returncode, self.starts()), (0, 2), r.stdout + r.stderr)
+        self.assertEqual(self.argv(2), [str(self.victory).encode()] + [a.encode() for a in args])
+        self.assertEqual(self.argv(1)[0], self.argv(2)[0], "the program the launcher chose")
+        self.assertIn("starting again (start 2; its log goes to ", r.stdout)
+        self.assertNotIn(self.NOT_AGAIN, r.stdout)
+        self.assertNotIn("no-windows-path", [p.name for p in self.fake.iterdir()])
+        self.assertEqual(r.stdout.count("ended with status 0"), 2)
+        self.assertTrue(r.stdout.rstrip().splitlines()[-1].startswith("play-proton: the run's record and log: "))
+
+    HOSTILE = ["play", "-rf", "--set",
+               "VICTORY_A=$(touch @/pwned) `touch @/pwned2` ; touch @/pwned3 & | > < * ? ~ %PATH% $HOME ${HOME}",
+               "VICTORY_B='single' \"double\" it\u2019s", "a b  c", "two\nlines\r\nand\rmore", "back\\slash\\n and a real \\",
+               "", "ends with a backslash\\", "arg fake\nthen play", "   leading and trailing   ", "--", "-", "*", "\u96ea \u00e9\u00e8"]
+
+    def test_each_hostile_argument_arrives_whole(self):
+        hostile = [a.replace("@", self.tmp.name) for a in self.HOSTILE]
+        self.ask(1, a_request(args=hostile[:1] + list(self.carried()[1:]) + hostile[1:]))
+        r = self.again()
+        self.assertEqual((r.returncode, self.starts()), (0, 2), r.stdout + r.stderr)
+        self.assertEqual(self.argv(2)[1:], [a.encode() for a in hostile[:1] + list(self.carried()[1:]) + hostile[1:]])
+        self.assertEqual([p.name for p in Path(self.tmp.name).glob("pwned*")], [], "nothing was run from an argument")
+
+    def test_only_an_asked_file_is_no_restart(self):
+        self.ask(1, asked_only=True)
+        r = self.again()
+        self.nothing_more(r, "only the request's .asked file is there, so the run died before its last act and asked for nothing")
+        self.assertEqual(r.returncode, 0)
+
+    def test_a_card_that_was_not_drained_is_no_restart(self):
+        self.ask(1, drained="no 2041")
+        r = self.again()
+        self.nothing_more(r, "the run ended without the card drained (drained no, 2041 ms)")
+        self.assertIn("until runs show how often that comes", r.stdout)
+
+    def test_a_request_without_its_end_is_no_restart(self):
+        self.ask(1, end=False)
+        self.nothing_more(self.again(), "the request has no end line as its last line")
+
+    def test_a_request_that_does_not_start_with_play_is_no_restart(self):
+        self.ask(1, args=("precompile", "Z:\\x"))
+        self.nothing_more(self.again(), "the request's first argument is not play but precompile")
+        (self.fake / "runs").unlink()
+        self.ask(1, args=("play\n",))  # the text `play` and a line feed, which is another word
+        self.nothing_more(self.again(), "the request's first argument is not play but $'play\\n'")
+
+    def test_a_version_line_that_is_not_known_is_no_restart(self):
+        for version in ("victory restart 2", "victory restart 1 ", "Victory restart 1", ""):
+            (self.fake / "runs").unlink(missing_ok=True)
+            self.ask(1, version=version)
+            self.nothing_more(self.again(), "the request's first line is not a version this launcher knows")
+
+    def test_other_requests_that_are_not_whole_are_no_restart(self):
+        good = self.whole()
+        for what, text, why in (
+                ("a then of another kind", self.whole(then="play now"), "second line is not a then this launcher knows"),
+                ("a then not known", self.whole(then="reboot"), "second line is not a then this launcher knows"),
+                ("an escape not known", good.replace(b"--restarted", b"--rest\\xarted"), "an escape this launcher does not know"),
+                ("a backslash at the end of a line", good.replace(b"--restarted", b"--restarted\\"), "an escape this launcher does not know"),
+                ("no argument", self.whole(args=()), "the request has no argument"),
+                ("a line more", good.replace(b"drained", b"extra line\ndrained"), "a line this launcher does not know"),
+                ("a line after the end", good + b"more\n", "no end line as its last line"),
+                ("lines ended by CR LF", good.replace(b"\n", b"\r\n"), "not a version this launcher knows"),
+                ("a drained line that is none", self.whole(drained="maybe 1"), "a line this launcher does not know"),
+                ("drained without milliseconds", self.whole(drained="yes"), "a line this launcher does not know"),
+                ("a NUL byte", good.replace(b"--res", b"--r\0es"), "holds a NUL byte"),
+                ("an empty file", b"", "not a version this launcher knows"),
+                ("no arg word", good.replace(b"arg --res", b"--res"), "a line this launcher does not know")):
+            with self.subTest(what):
+                (self.fake / "runs").unlink(missing_ok=True)
+                self.ask(1, text)
+                self.nothing_more(self.again(), why)
+
+    def test_a_request_left_from_before_the_start_is_not_one_of_this_run(self):
+        path = self.request_path()
+        path.parent.mkdir(parents=True)
+        path.write_bytes(self.whole())
+        Path(f"{path}.asked").write_bytes(self.whole())
+        r = self.again()
+        self.assertEqual((r.returncode, self.starts()), (0, 1), r.stdout)
+        self.assertNotIn(self.NOT_AGAIN, r.stdout, "a run that asked for nothing is told nothing: the old .asked is not its")
+        self.assertFalse(path.exists() or Path(f"{path}.asked").exists())
+        # and one that is whole is no more a restart than a sentence
+        path.write_bytes(self.whole())
+        self.assertEqual(self.again().returncode, 0)
+        self.assertEqual(self.starts(), 2, "one more start, and no start after it")
+
+    def test_a_stop_sign_in_the_run_is_no_restart(self):
+        self.kernel(self.SIGN)
+        self.ask(1)
+        r = self.again()
+        self.nothing_more(r, "the kernel's log has a stop sign since the first start (Xid 13 (1 lines)): a card that faulted is not started on again")
+        self.assertEqual(r.returncode, 3, "and the run has failed")
+
+    def test_a_stop_sign_in_a_later_run_is_no_restart_either(self):
+        self.ask(1)
+        self.ask(2)
+        (self.fake / "sign-in-2").write_text(self.SIGN)
+        r = self.again()
+        self.assertEqual(self.starts(), 2, r.stdout)
+        self.assertEqual(r.stdout.count(self.NOT_AGAIN), 1)
+        self.assertIn("Xid 13", r.stdout.split(self.NOT_AGAIN)[1])
+        self.assertEqual(r.returncode, 3)
+
+    def test_a_kernel_log_that_cannot_be_read_is_no_restart(self):
+        self.tool("journalctl", "#!/usr/bin/env bash\nexit 1\n")
+        self.ask(1)
+        r = self.again()
+        self.nothing_more(r, "the kernel's log cannot be read, so a card that faulted could not be seen")
+        self.assertEqual(r.returncode, 0)
+
+    def test_a_status_that_is_not_0_is_no_restart(self):
+        self.ask(1)
+        self.per_run("status", 1, 5)
+        r = self.again()
+        self.nothing_more(r, "the program ended with status 5, and only a status of 0 is started again")
+        self.assertEqual(r.returncode, 5)
+
+    def test_an_end_asked_for_by_the_launchers_options_is_no_restart(self):
+        self.three_windows()
+        self.ask(1)
+        r = self.again("--minutes", "3", FAKE_SLEEP="7", FAKE_CLOCK_SPEED="60")
+        self.assertEqual(self.closed(), ["0x00000002"], "the window was asked, and the title ended with a request that was whole")
+        self.nothing_more(r, "--close-on-fault or --minutes asked the window to close: that end was asked for here, not by the menu")
+        (self.fake / "runs").unlink()
+        (self.fake / "windows").write_text(self.window(1, self.old.pid, "an old window"))
+        self.kernel(self.SIGN)
+        r = self.again("--close-on-fault", FAKE_SLEEP="7")
+        self.nothing_more(r, "--close-on-fault or --minutes asked the window to close")
+
+    def test_a_preload_is_a_plain_restart_and_says_so(self):
+        self.ask(1, then="preload")
+        r = self.again()
+        self.assertEqual(self.starts(), 2, r.stdout)
+        self.assertEqual(r.stdout.count("the menu asked for a preload: it is not made from here"), 1)
+        self.assertIn("so this is a plain restart", r.stdout)
+        self.assertEqual(self.argv(2)[1:], [a.encode() for a in self.carried()])
+        env = (self.fake / "env").read_text()
+        self.assertNotIn("VICTORY_PRELOAD", env)
+        self.assertNotIn("VICTORY_CLEAR_SHADERS", env)
+        self.assertEqual(r.returncode, 0)
+
+    def test_clearing_the_shaders_is_a_plain_restart_and_says_it_is_not_made(self):
+        self.ask(1, then="clear-shaders")
+        r = self.again()
+        self.assertEqual(self.starts(), 2, r.stdout)
+        self.assertEqual(r.stdout.count("the menu asked for the shader caches to be cleared: they are not cleared from here"), 1)
+        self.assertNotIn("VICTORY_CLEAR_SHADERS", (self.fake / "env").read_text())
+
+    def test_two_restarts_in_a_row_are_one_series(self):
+        for run in (1, 2):
+            self.ask(run, a_request(args=self.carried("--set", f"VICTORY_N={run}")))
+        self.per_run("status", 3, 6)
+        r = self.again()
+        self.assertEqual((r.returncode, self.starts()), (6, 3), "the status is the last start's: " + r.stdout)
+        self.assertEqual([self.argv(n)[-1] for n in (2, 3)], [b"VICTORY_N=1", b"VICTORY_N=2"])
+        self.assertEqual(r.stdout.count("ended with status"), 3)
+        self.assertEqual(r.stdout.count("the run's record and log"), 1, "said once, after the last start")
+        records = list(self.logs().glob("run-record-*.txt"))
+        self.assertEqual((len(records), len(list(self.logs().glob("kernel-*.txt")))), (1, 1), "one record and one set of kernel lines for all")
+        text = records[0].read_text()
+        self.assertEqual([l.split(":")[0].split(" ")[:2] for l in text.splitlines() if l.startswith("restart ") and "argument" not in l],
+                         [["restart", "1"], ["restart", "2"]])
+        self.assertIn("restart argument VICTORY_N=2", text)
+        self.assertEqual(text.splitlines()[-1].split(" status ")[-1], "6", "the last line of the record is of the last start")
+        self.assertEqual(text.count("started "), 1)
+
+    def test_a_title_that_asks_at_once_every_time_is_started_three_times_more_and_no_more(self):
+        for run in range(1, 8):
+            self.ask(run)
+        r = self.again(FAKE_LINGER="0")
+        self.assertEqual(self.starts(), 4, r.stdout)
+        self.assertIn(self.NOT_AGAIN + "the title asked for a restart 3 times in a row, each of a run of under 300 seconds, and a start more is not made", r.stdout)
+
+    def test_a_long_run_begins_the_count_again(self):
+        for run in range(1, 12):
+            self.ask(run)
+        self.per_run("sleep", 3, 6)  # 6 seconds of the clock below, which runs 60 times as fast: 6 minutes
+        r = self.again(FAKE_LINGER="0", FAKE_CLOCK_SPEED="60")
+        self.assertEqual(self.starts(), 7, r.stdout)
+        self.assertEqual(r.stdout.count(self.NOT_AGAIN), 1)
+
+    def test_minutes_is_for_all_the_starts_and_is_not_begun_again_at_a_restart(self):
+        self.three_windows()
+        self.ask(1)
+        self.per_run("sleep", 1, 3)
+        self.per_run("sleep", 2, 9)
+        # the watcher's first look is at 5 seconds, which is 5 minutes of the clock it reads, and its second at 10: 10
+        # minutes since the first start. A limit of 7 is passed at that look, in the second run, which began at 3 seconds;
+        # one begun again at the restart would have found 7 seconds only (7 minutes) at its second look, 13 s after the first.
+        r = self.again("--minutes", "7", FAKE_CLOCK_SPEED="60")
+        self.assertEqual((r.returncode, self.starts()), (0, 2), r.stdout)
+        self.assertEqual(self.closed(), ["0x00000002"])
+        self.assertEqual(len([c for c in self.calls("wmctrl-calls") if c.startswith("-i -c")]), 1)
+        self.assertLess(r.stdout.index("starting again"), r.stdout.index("7 minutes have gone: asked the window 0x00000002"))
+        self.assertNotIn("cannot", r.stderr)
+
+    def test_a_tool_runs_once_and_is_given_no_switch(self):
+        path = self.request_path()
+        path.parent.mkdir(parents=True)
+        self.ask(1)
+        r = self.again("--tool", "shader-model", FAKE_REQUEST_AT=str(path))
+        self.assertEqual((r.returncode, self.starts()), (0, 1), r.stdout)
+        self.assertTrue(path.is_file(), "a request was written, and nothing read it")
+        self.assertEqual(self.argv(1), [str(self.victory).encode(), b"shader-model"])
+        self.assertNotIn(self.NOT_AGAIN, r.stdout)
+        self.assertNotIn("starting again (start", r.stdout)
+        self.assertEqual(self.run_it("--tool", "x", dry=True).stdout.count("restart request"), 0)
+
+    def test_a_precompile_runs_once_and_is_given_no_switch(self):
+        path = self.request_path()
+        path.parent.mkdir(parents=True)
+        self.ask(1)
+        r = self.again("--precompile", FAKE_REQUEST_AT=str(path))
+        self.assertEqual((r.returncode, self.starts()), (0, 1), r.stdout)
+        self.assertFalse([a for a in self.argv(1) if b"VICTORY_RESTART_FILE" in a or b"ORDERLY" in a])
+
+    def test_a_dry_run_shows_the_switches_and_the_path_and_starts_nothing(self):
+        r = self.run_it(dry=True)
+        path = self.request_path()
+        lines = r.stdout.splitlines()
+        self.assertIn("arg VICTORY_ORDERLY_END=1", lines)
+        win = "Z:" + str(path).replace("/", "\\")
+        self.assertIn("arg VICTORY_RESTART_FILE=" + win, lines)
+        self.assertIn(f"restart request: {path} (the program is given {win})", lines)
+        self.assertEqual(self.starts(), 0)
+        self.assertFalse(path.parent.exists(), "not even its folder is made")
+
+    def test_a_callers_set_turns_each_switch_off(self):
+        args, _, sets = self.dry("--set", "VICTORY_ORDERLY_END=0", "--set", "VICTORY_RESTART_FILE=")
+        last = {}
+        for s in sets:
+            last[s.split("=")[0]] = s.split("=", 1)[1]
+        self.assertEqual((last["VICTORY_ORDERLY_END"], last["VICTORY_RESTART_FILE"]), ("0", ""), "the program takes the last")
+        self.assertEqual(sets[-2:], ["VICTORY_ORDERLY_END=0", "VICTORY_RESTART_FILE="])
+        # run: the program is told an empty file, it writes nothing, and nothing is read
+        self.ask(1)
+        r = self.again("--set", "VICTORY_RESTART_FILE=")
+        self.assertEqual((r.returncode, self.starts()), (0, 1), r.stdout)
+        self.assertEqual((self.fake / "no-windows-path").read_text(), "\n")
+        self.assertNotIn(self.NOT_AGAIN, r.stdout)
+        # a file of the caller's own cannot be read here
+        r = self.run_it("--set", "VICTORY_RESTART_FILE=Z:\\x\\y", dry=True)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--set VICTORY_RESTART_FILE=<a file> is refused", r.stderr)
 
 if __name__ == "__main__":
     unittest.main()
