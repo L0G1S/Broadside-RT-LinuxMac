@@ -1432,6 +1432,41 @@ mod host {
 mod tests {
     use super::*;
 
+    /// A title image registered for one test. The table of images is shared
+    /// by every test of the program, and `runtime::image_containing` reads
+    /// the headers at each registered base, so a base nothing is mapped at
+    /// would fault whichever test asks for an address above it next. This is
+    /// memory that is really there with the two header fields the lookup
+    /// reads (`e_lfanew` and `SizeOfImage`), registered under `path` and
+    /// forgotten again on drop, also when an assertion fails. The memory is
+    /// leaked: the lookup reads headers after it has let go of the table's
+    /// lock, so a test ending on another thread must not free what a lookup
+    /// of this thread is about to read. `SIZE` is `SizeOfImage`; the
+    /// allocation is a page longer, so an address just past the image is
+    /// still ours and never inside another test's image.
+    struct StandInImage {
+        base: usize,
+    }
+
+    impl StandInImage {
+        const SIZE: usize = 0x2000;
+
+        fn new(path: &str) -> Self {
+            let mut memory = vec![0u8; Self::SIZE + 0x1000].into_boxed_slice();
+            memory[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+            memory[0xd0..0xd4].copy_from_slice(&(Self::SIZE as u32).to_le_bytes());
+            let base = Box::leak(memory).as_ptr() as usize;
+            runtime::set_image_path(base, std::path::Path::new(path));
+            Self { base }
+        }
+    }
+
+    impl Drop for StandInImage {
+        fn drop(&mut self) {
+            runtime::forget_image(self.base);
+        }
+    }
+
     /// On a Core Ultra 7 265K (fast cores 0, 1, 6-9, 18, 19) the title's
     /// processors 0-7 become the eight fast cores and its 13 a slow one;
     /// where all cores are alike nothing moves.
@@ -1464,12 +1499,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn module_handle_ex_finds_title_images_by_address() {
-        // Just the headers the lookup reads: `e_lfanew` and `SizeOfImage`.
-        let mut image = vec![0u8; 0x2000];
-        image[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
-        image[0xd0..0xd4].copy_from_slice(&0x2000u32.to_le_bytes());
-        let base = image.as_ptr() as usize;
-        runtime::set_image_path(base, std::path::Path::new("fake_title.dll"));
+        let image = StandInImage::new("fake_title.dll");
+        let base = image.base;
         let mut out = std::ptr::null_mut();
         let inside = (base + 0x1234) as *const u16;
         assert_eq!(GetModuleHandleExW(FROM_ADDRESS | 2, inside, &mut out), 1);
@@ -1480,7 +1511,6 @@ mod tests {
         let past = (base + 0x2000) as *const u8;
         // Past the image: the host's answer (no module there).
         assert_eq!(GetModuleHandleExA(FROM_ADDRESS, past, &mut out), 0);
-        runtime::forget_image(base);
     }
 
     /// The title's idle and lowest threads run below normal; the others as
@@ -1532,8 +1562,8 @@ mod tests {
 
     #[test]
     fn title_images_report_their_original_path() {
-        let base = 0x7000_0000_0000;
-        runtime::set_image_path(base, std::path::Path::new(r"C:\title\game.exe"));
+        let image = StandInImage::new(r"C:\title\game.exe");
+        let base = image.base;
         let module = base as *mut c_void;
         let mut buf = [0xFFFFu16; 32];
         let n = GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32);
@@ -1559,8 +1589,8 @@ mod tests {
         let last_error = || unsafe { GetLastError() };
         // SAFETY: sets this thread's last error.
         let stale = || unsafe { SetLastError(ERROR_INSUFFICIENT_BUFFER) };
-        let base = 0x7200_0000_0000;
-        runtime::set_image_path(base, std::path::Path::new(r"C:\title\game.exe"));
+        let image = StandInImage::new(r"C:\title\game.exe");
+        let base = image.base;
         let module = base as *mut c_void;
         let (mut wide, mut narrow) = ([0u16; 512], [0u8; 512]);
         stale();
@@ -1825,9 +1855,10 @@ mod tests {
 
     #[test]
     fn title_dlls_and_pseudo_modules_are_found_by_name() {
-        let base = 0x7100_0000_0000usize;
-        runtime::set_image_path(base, std::path::Path::new(r"C:\title\Mapped.dll"));
+        let image = StandInImage::new(r"C:\title\Mapped.dll");
+        let base = image.base;
         runtime::set_title_dll_loader(Box::new(|file| match file {
+            // Only an answer: nothing is registered or read there.
             "late.dll" => Ok(Some(0x7200_0000_0000)),
             "broken.dll" => Err("bad image".into()),
             _ => Ok(None),
@@ -1929,8 +1960,8 @@ mod tests {
     /// No buffer: nothing written, the error says it was too small.
     #[test]
     fn a_title_image_name_into_no_buffer() {
-        let base = 0x7300_0000_0000;
-        runtime::set_image_path(base, std::path::Path::new(r"C:\title\game.exe"));
+        let image = StandInImage::new(r"C:\title\game.exe");
+        let base = image.base;
         let module = base as *mut c_void;
         assert_eq!(GetModuleFileNameW(module, std::ptr::null_mut(), 0), 0);
         assert_eq!(GetModuleFileNameA(module, std::ptr::null_mut(), 0), 0);
