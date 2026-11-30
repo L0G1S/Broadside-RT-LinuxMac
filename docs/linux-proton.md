@@ -156,9 +156,19 @@ compiles at run time, and accepts `[RootSignature(...)]` but leaves it out of
 the code, so vkd3d-proton fails `CreateRootSignature` with `E_FAIL` (no `RTS0`
 part). The helpers that read their root signature from their code are then
 off: the depth planes' pass, keeping the card awake, the scatter, the upload
-check, the tiles' look. A DXC fallback for them is in a pull request of its
-own. Don't install `d3dcompiler_47` with winetricks either: it is too old for
-these shaders.
+check, the tiles' look. They fall back to DXC where it is found (`hlsl.rs`:
+`VICTORY_DXC` names `dxcompiler.dll` or its folder, else it is looked for
+beside `victory.exe`), and `VICTORY_DXC_HLSL_2018=1` goes with it. Don't
+install `d3dcompiler_47` with winetricks either: it is too old for these
+shaders.
+
+The four passes of the RTX-cores mode (records, leaves, decode, seal), the
+upscale fallback and the in-place probe called the system's compiler alone,
+and Wine's has no `Load2`, `Load3`, `Load4` or interlocked methods on a raw
+buffer. Since 2026-11-30 they go through the same fallback. Under Wine 11.22
+without a display their five compile tests fail without DXC and pass with DXC
+1.8.2505.32 beside the test program. As DXIL under vkd3d-proton these passes
+have not run on a card yet.
 
 ## DLSS Super Resolution (checked without the title)
 
@@ -367,6 +377,10 @@ BrayanOfficiel/VIctory-linux's `wineserver-view-tree.patch` (2 runs each, same
 save, chase cutscene): 19.1 and 19.3 fps against 13.7 and 15.3, preparing
 30 ms a frame against 54 to 88, no frame under 8 fps against 5 and 12 lines.
 
+It is not in Proton Experimental 11.0-20261123b either, the newest tag on
+2026-11-30: `find_mapped_view` in its Wine's `server/mapping.c` still walks the
+list, and upstream's change is dated 2026-11-25, two days after that tag.
+
 Before that was known, `VICTORY_VRAM_BUDGET_MB=12000` made runs last
 longer. NVIDIA's Linux driver does not move memory out to system RAM the
 way Windows does, so a budget above what is free on the card is worse here
@@ -548,7 +562,8 @@ none of these is a measured effect of one change.)
   system's budget, 5,900 MB and 4,900 MB alike: `VICTORY_VRAM_BUDGET_MB` moves the
   line from which new textures wait and the room for copies of buffers, and
   does not keep the card from filling. What was in use beside the layer's own
-  count was 0.5 GB in run 1 and 1.5 GB in the others; what it is was not found.
+  count was 0.5 GB in run 1 and 1.5 GB in the others; what it is was not found
+  then (the next section has what it comes with).
   `no room, new textures wait` stood in 71 of 92, 63 of 81, 66 of 79 and 95 of
   109 of the layer's lines about it.
 - **Where the frame went**, in runs 2, 3 and 4 (medians): 130 ms a frame in runs
@@ -572,3 +587,99 @@ none of these is a measured effect of one change.)
 
 Not checked: anything against Windows, a save, sound for longer than a start, the
 Series X profile, DLSS, ray tracing, another card or distribution.
+
+### What the logs and the driver's source say (2026-11-30)
+
+Read afterwards from the four logs, the kernel's journal and NVIDIA's open
+module at the tag that ran (620.70.06), with no further run. The scripts and
+notes are kept outside the repository.
+
+- **The kernel lines are the module's two records of the card's address space
+  disagreeing.** It keeps what is mapped twice: a tree for each block of
+  addresses (`gpu_vaspace.c`) and a list for each memory object
+  (`mapping_list.c`). `Failed to insert new mapping node` is the list already
+  holding an entry over a range the tree had just taken. `can't update VA space
+  for mapping` (run 2 only) is a map whose first byte lies inside a node the
+  tree still holds. The assertions at `gpu_vaspace.c:4155` and `:1846` are
+  unmaps of ranges the tree has no node for. A failed map is answered with a
+  status; a failed unmap is not answered at all. The files on these paths are
+  the same, byte for byte, in 620.73.04.
+- **Both failed mappings came at one scene change.** Of the shaders translated
+  from 7 s before to 2 s after each, 216 are the same in runs 2 and 3. Run 4
+  translated 225 of them 242 to 250 s after its start and run 1 135 of them at
+  330 to 334 s, with no kernel line. In the second of the failed mapping 123
+  and 109 lines of the log are pipelines made; run 4 has seconds of 88 and 151
+  such lines at the same scene change (244 and 249 s) without one.
+- **What differed there was room on the card.** Across that scene change the
+  card's own use rose by 344 MB in run 1 and by about 170 MB in run 4. In runs
+  2 and 3 it stood at its ceiling already (6,277 of a budget of 6,287 MB in
+  run 2) and rose by 3 and 30 MB. That is four runs and a rule found after
+  looking: two and two fall this way by chance once in six. A full card is not
+  enough by itself, since runs 1 and 4 were full afterwards, to their end,
+  without a line.
+- **About 1 GB beside the layer's own count comes with two compute pipelines.**
+  The system changed its budget for the card five times in the four runs, each
+  time 9 to 16 ms after the host pipeline of one of the same two compute
+  shaders was made: down by 866 to 958 MB, 99 to 124 s after the start, while
+  the layer's own count stood still and `nvidia-smi`'s total rose by about
+  1.0 GB (runs 2, 3 and 4). In run 1 it fell after one of the two and came back
+  0.4 s later, after the other. What the driver takes there is not known.
+- **2.0 to 2.5 GB of the layer's own count is in no line of a normal build.**
+  Textures, the free room inside texture blocks and the card's copies of
+  buffers are 3.9 to 4.8 GB of 6.3 to 7.2. By the code, not measured: the
+  render targets held are about 1.6 GB of the rest, and about 0.8 GB is there
+  from the menus on. Texture blocks are a high-water mark: textures let go
+  freed room inside blocks, and textures and free room together stayed within
+  100 MB of their highest.
+- **`VICTORY_VRAM_BUDGET_MB`** replaces the budget figure that the texture
+  queue's line and the cap on buffer copies are worked out from. It holds back
+  no render target and nothing that is already made, which is why own use sat
+  above it for most of runs 3 and 4.
+
+Not known: whether any of this is the faults' cause; what vkd3d-proton said
+(its output was off in all four runs); whether this driver offers
+`VK_EXT_pageable_device_local_memory`, on which vkd3d-proton's fall-back to the
+PC's memory depends (`libs/vkd3d/memory.c`).
+
+### Under Wine, without a card (2026-11-30)
+
+Wine 11.22 and Proton Experimental 11.0-20261123b. Test programs run without a
+display, so no device is made.
+
+- **An append is two steps.** Wine's `NtWriteFile` asks the file's size and
+  then writes at that offset (`dlls/ntdll/unix/file.c`), where Windows moves to
+  the end and writes as one. Eight threads appending crash records of 8 KiB
+  wrote over each other, and `concurrent_crash_records_stay_together` failed 9
+  runs in 10 under both. The crash reporter now holds a byte lock around each
+  of its appends, under Wine only: 10 runs of 10 pass, and none of 10 with
+  every thread locking a byte of its own. The run log's own writer is not
+  covered.
+- **`QueryThreadCycleTime` fails** with error 120 (not implemented), for the
+  calling thread and for another. `GetThreadTimes` works and counts in ticks of
+  10 ms, charged to whichever thread runs when the tick falls: a spinning
+  thread read every millisecond moved 99 times in a second, by exactly 10 ms
+  each. `VICTORY_FRAME_BOUND` and `VICTORY_TIMELINE` read it where the first
+  call fails and say so in their lines: a thread's running time is then good
+  to about 10 ms a second, not finer.
+- **`perf` sees user space only** with `kernel.perf_event_paranoid` at 2, the
+  setting here: time inside the kernel (`mprotect`, faults, the write watch's
+  own call) is in no sample. Wine's Unix libraries resolve to names; the
+  Windows side, the layer and the title among it, shows as module and offset.
+- **The launcher reads the kernel's log while a run goes**, every 5 s, and says
+  a stop sign at once. `--close-on-fault` and `--minutes N` ask the title's
+  window to close through `wmctrl`, once, and end nothing by force. Tried
+  without the title: Proton's Notepad under the name `victory.exe` with
+  `--minutes 1` had its window asked after the minute and closed, and a window
+  another program opened meanwhile was not asked. No stop sign has come in
+  such a run yet.
+- **Tests.** Every test program of the workspace under plain Wine without a
+  display: 86 tests failed on `main` and 30 with this day's changes, none of
+  them new. The 54 of `victory-shader` that panicked for want of a device now
+  return early (617 pass), and the crash records' test passes. Left, and the
+  same on `main`: 14 in `victory-gpu` (9 of them pass with DXC beside the test
+  program), 8 in `victory-hle`, 3 in `xtask`, 2 in the `victory` program, and
+  one each in `victory-game` and in the `pinned_mod` and `load_probe` programs.
+  One more of `victory-hle`,
+  `a_read_by_range_waits_only_for_a_remapping_that_meets_it`, failed in the run
+  of `main` and not in the other. Clippy's 104 findings are the same before and
+  after.
