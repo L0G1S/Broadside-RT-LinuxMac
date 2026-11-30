@@ -4959,6 +4959,9 @@ mod tests {
     fn what_is_left_alone_is_no_known_hole() {
         let _one = crate::watch::one_view_test();
         let p = placeholder(3);
+        // As the runtime does for the title's: a host that cannot be asked (Wine) goes by this
+        // (`super::placeholder`). `title_memory_freed` below takes it back.
+        super::title_placeholder_reserved(p, 3 * BLOCK);
         let known = |block: usize| published(p + block * BLOCK, p + (block + 1) * BLOCK);
         let ask = || writes(p, p + 3 * BLOCK, true).expect("as a view");
         ask();
@@ -7017,9 +7020,17 @@ mod many_askers_tests {
             assert_eq!(view.Value as usize, to);
             super::title_memory_remapped(to, PAGE);
         };
+        // Whether the host tells placeholders itself: asked before it is told of this one, as
+        // the runtime tells of the title's. Where it does not (Wine), what was told is all there
+        // is, views in it too, and only blocks that hold nothing are ever asked about (`protect`).
+        let host_tells = super::placeholder(at / PAGE);
+        super::title_placeholder_reserved(at, BLOCKS * PAGE);
         map(1);
         map(5);
-        assert!(super::placeholder(at / PAGE) && super::placeholder(at / PAGE + 7) && !super::placeholder(at / PAGE + 5));
+        assert!(super::placeholder(at / PAGE) && super::placeholder(at / PAGE + 7));
+        assert!(!host_tells || !super::placeholder(at / PAGE + 5));
+        let empty = |block: usize| super::uncommitted_end(at / PAGE + block) > at / PAGE + block;
+        assert!(empty(0) && empty(7) && !empty(1) && !empty(5), "a view is never asked about");
         let end = at + BLOCKS * PAGE;
         let ask = |since: u64| -> (u64, Vec<usize>) {
             let (now, written) = writes(at, end, true).expect("a view");
@@ -7090,6 +7101,8 @@ mod many_askers_tests {
                 CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (BLOCKS * PAGE) as u32, std::ptr::null());
             (at, section as usize)
         };
+        // (As the runtime tells of the title's: see `holes_are_known_until_the_runtime_tells`.)
+        super::title_placeholder_reserved(at, BLOCKS * PAGE);
         let end = at + BLOCKS * PAGE;
         let (stop, by_bits) = (AtomicBool::new(false), AtomicUsize::new(0));
         let number = |written: &[(usize, u64)], block: usize| written.iter().find(|w| w.0 == at / PAGE + block).map_or(0, |w| w.1);
