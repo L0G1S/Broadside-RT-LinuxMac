@@ -403,6 +403,10 @@ are skipped. Runs so far were started by hand, with a dozen variables.
 4. Steam on Linux: `victory.exe` itself as a non-Steam game with Proton
    Experimental forced and the launcher as the wrapper of `%command%`, so
    Steam Input and the overlay reach the title.
+   `scripts/play-proton.sh --steam` is that wrapper (docs/linux-proton.md, "Started
+   from Steam"): it runs Steam's command with the arguments of a start behind it
+   in Steam's prefix, and is tested with stand-ins for Steam's command, never
+   started from a real Steam.
 
 **Validation.** L2, three times in a row from an empty prefix, on the laptop:
 one command, no variable typed, the title's world reached; the log folder has

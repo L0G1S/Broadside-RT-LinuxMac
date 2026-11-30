@@ -302,6 +302,90 @@ Also seen:
   likely cause and was not shown to be. The title was not part of it. Do not
   force-kill runs that hold the card.
 
+## Started from Steam
+
+Steam Input and the overlay reach a game only when Steam starts it. `scripts/play-proton.sh --steam` is the
+launcher for that: the title is added to Steam as a non-Steam game whose target is `victory.exe` itself, Steam
+runs it under Proton Experimental, and the launcher is the wrapper in the launch options. (The Steam stub
+`scripts/play-steam.rs` starts PowerShell, which is a stub under Proton, and is not for this.)
+
+**This has never been started from a real Steam.** It was written against what Steam is known to do and tested
+with stand-ins for its command (below). The first start from Steam is the user's to try, and what follows is
+the way to try it, not a record of one.
+
+Steps, in Steam's own windows (the names of the menus and buttons are from memory of the desktop client and were
+not checked against a running one):
+
+1. In the library, the Games menu (or the plus at the bottom left), then "Add a Non-Steam Game to My
+   Library". The list shows installed programs only: press "Browse", set the file type to all files, pick the
+   Windows build of `victory.exe` (`target/x86_64-pc-windows-msvc/release/victory.exe`, or the one beside the
+   title's files), then "Add Selected Programs".
+2. Right-click the new entry, "Properties". On the first page, the name can be changed; "Target" is the path of
+   `victory.exe` (Steam puts it in quotes), "Start In" its folder.
+3. Page "Compatibility": tick "Force the use of a specific Steam Play compatibility tool" and choose "Proton
+   Experimental". Steam runs a Windows program only through a compatibility tool.
+4. Start it once from "Play" with the launch options empty. That start is for Steam to make the game's prefix
+   (a folder `steamapps/compatdata/<a number>/pfx`): the launcher does not make a prefix of Steam's, and
+   refuses to start while there is none. `victory.exe` with no arguments may start the title with its own
+   defaults; close it from its own window.
+5. Back in "Properties", "Launch Options":
+
+   ```
+   /path/to/scripts/play-proton.sh --steam --game /path/to/the/title's/folder -- %command%
+   ```
+
+   with the launcher's options before the `--` (`--res`, `--dlss`, `--fg`, `--set NAME=VALUE`, `--fetch`,
+   `--card`, `--close-on-fault`, and the others `scripts/play-proton.sh --help` lists). A path with a space
+   needs quotes, as in a shell. Nothing goes after `%command%`: Steam puts its own command line there, which
+   ends with `victory.exe`, and the launcher gives that program its arguments (`play`, the title, the
+   options) behind it. To see what the launcher would run, give it `--dry-run` before the `--` in a terminal,
+   with `STEAM_COMPAT_DATA_PATH` set to the folder from step 4 and any command after the `--`.
+
+What is Steam's and what is the launcher's:
+
+- Steam's: the Proton build and its runtime, the prefix (`STEAM_COMPAT_DATA_PATH`, and the `pfx` folder in
+  it), `victory.exe` (the last word of Steam's command), and everything else in the environment (`STEAM_COMPAT_*`,
+  `SteamAppId`, the overlay's preloads). Because of that `--prefix`, `--proton`, `--runner` and `--victory` are
+  refused with `--steam`, and so are `--tool` and `--precompile`, which are for a terminal.
+- The launcher's: `--game` (Steam's target is `victory.exe`, not the title), the options and `--set` list as
+  arguments of `victory.exe`, the work-arounds, the shader caches and the card's name in the environment, the
+  inhibitor, the kernel's log and the run's record, the restart the F1 menu asks for. Each place that depends on
+  the prefix follows Steam's: the settings file, the log folder (`pfx/drive_c/users/steamuser/AppData/Local/victory/logs`),
+  NVIDIA's and AMD's files, what `--fetch` gets, the name of the restart request and `--no-input-method`.
+- A start without `STEAM_COMPAT_DATA_PATH` (not from Steam, or Proton not forced), without words after `--`,
+  or with a prefix Steam has not made is refused with a sentence that says how the launch options must look.
+- `--check` and `--dry-run` work: `--check` looks at this PC and the files and says Proton is Steam's; it runs
+  none of Steam's command.
+- A restart the F1 menu asks for runs Steam's command again, the same words, with the request's arguments
+  behind them.
+
+What was tested (`tests/linux/test_steam_mode.py`, no Steam, no Proton, no card): with stand-ins for Steam's
+runtime entry point and for `proton`, shaped as the lines below say, the launcher runs the words after `--`
+as they are (spaces, quotes, `$(...)`, a leading dash and an empty word arrive whole and run nothing), puts the
+arguments of a start behind them, runs no `umu-run`, sets the work-arounds and no prefix or Proton, follows
+`STEAM_COMPAT_DATA_PATH` in each place named above, refuses what it should, restarts Steam's command on a
+request, and does not change a start without `--steam`.
+
+What was not tested, and is assumed (each is a place a real Steam can differ):
+
+- The shape of `%command%`: Steam's reaper (`reaper SteamLaunch AppId=... --`), the runtime's entry point
+  (`--verb=waitforexitandrun --`), then `proton waitforexitandrun <victory.exe>`. The launcher only needs the
+  last word to be the path of `victory.exe` (else it warns and looks for victory.exe as without `--steam`) and,
+  for `--no-input-method`, a word named `proton` followed by `waitforexitandrun` or `run` (else it says nothing
+  was set). It does not need the rest.
+- That the environment the launcher sets reaches the game through Steam's runtime container
+  (`VKD3D_CONFIG`, `__GL_SHADER_DISK_CACHE_PATH` and the rest) and that the cache folders under the user's
+  home are visible in it. This is the same way a launch option such as `VAR=1 %command%` works.
+- That Steam keeps counting the game as running, and the overlay and Steam Input stay on it, while the
+  launcher is the process Steam started and the game its child in a session of its own (`setsid`) under
+  `systemd-inhibit`. Other wrappers (`gamemoderun`, `mangohud`) are used in the same place.
+- That Proton makes the prefix at the first start of a game that has none.
+- Whether Proton Experimental, as Steam has it now, is the build the notes' runs were made with: the launcher
+  does not choose a build, and writes the one it finds (from Steam's `proton` word) into the run's record.
+
+The aim of this step is the plan's: started from Steam, the overlay opens and `VICTORY_GAMEPAD_LOG=1`
+(`--set VICTORY_GAMEPAD_LOG=1`) names the pad path that answered. Neither has been seen.
+
 ## Not tested
 
 DLSS in the title, frame generation (DLSS or FSR 3), HDR, other cards and

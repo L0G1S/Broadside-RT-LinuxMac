@@ -39,12 +39,44 @@
 #   --minutes <N>       ask the same after N minutes (1 to 1440), whether or not a sign came
 #   --tool <words>      run `victory.exe <words>` in the same environment, for example --tool config;
 #                       takes all that follows it, so it goes last (after --dry-run too)
+#   --steam             Steam starts it, and this is the wrapper in its launch options (see below)
 #   --dry-run           print what would be run and set, and do nothing
 #   --check             run the preflight (below) and say what each check looked at and what it makes
 #                       of it, one line each; start nothing (not with --dry-run, --precompile,
 #                       --fetch or --tool). --game is not needed: the checks are of this PC. With it
 #                       the title's folder, victory.exe and Proton are looked at too, and a missing
 #                       one is a refusal. Ends with 2 where a start would have been refused, else 0
+#
+# --steam, for the title added to Steam as a non-Steam game (docs/linux-proton.md, "Started from Steam"): the
+# game's target in Steam is victory.exe itself, its compatibility tool is forced to Proton Experimental, and
+# its launch options are
+#
+#   /path/to/scripts/play-proton.sh --steam --game <the title's folder> [options] -- %command%
+#
+# Steam replaces %command% with its own command line (its runtime's entry point, Proton's `proton
+# waitforexitandrun` and victory.exe) and runs this script with it. Nothing goes after %command%.
+#   - taken from Steam: the words after -- (Steam's command; this runs them as they are, each word as one
+#     argument of its own, never through a shell, after the same inhibitor and with the same watcher, record
+#     and kernel's log as a start without --steam); the Proton build and the runtime, which are Steam's;
+#     the prefix, which is STEAM_COMPAT_DATA_PATH (its pfx folder is the prefix every place below follows:
+#     the settings file, the log folder, NVIDIA's and AMD's files, --fetch's, the restart request's name, the
+#     input method); victory.exe, which is the last word of Steam's command; and the rest of Steam's
+#     environment (STEAM_COMPAT_*, SteamAppId, the overlay's), which is left as it is.
+#   - taken from here, as in any start: --game (Steam's target is victory.exe, not the title), the options
+#     and the --set list, which go after Steam's command as victory.exe's own arguments (play, the title's
+#     executable, the options, the --set list); the work-arounds, the caches and the card's name, set in
+#     the environment Steam's command is run in; the run's record and the kernel's log; the restarts.
+#   - no umu-run and no proton of this script's own is run, and no prefix or Proton is chosen: --prefix,
+#     --proton, --runner and --victory choose what Steam chooses and are refused, and so are --tool and
+#     --precompile (a terminal's, not a launch from Steam's). A start without STEAM_COMPAT_DATA_PATH, or
+#     without words after --, or with the prefix not made yet, is refused with a sentence. The prefix is made
+#     by Steam's own first start (the title's launch options empty, or %command% alone): this script does not
+#     make a prefix of Steam's, and says so. --dry-run and --check work as without --steam (--check without
+#     a start of Proton's; it looks at the files and says Proton is Steam's).
+#   - --no-input-method runs Proton's `run reg.exe` through Steam's command up to its `proton` word (the
+#     one followed by waitforexitandrun or run); where there is none it says so and sets nothing.
+#   - a restart the menu asks for starts Steam's command again with the request's arguments, as victory.exe
+#     is started again without --steam. Not tried from a real Steam: see the section named above.
 #
 # --fetch downloads files that are not ours, under their makers' licences, each from its maker's own
 # server: NVIDIA's DLSS (Streamline) files from github.com/NVIDIA-RTX/Streamline (about 260 MB, of which
@@ -190,6 +222,7 @@ game= victory= prefix=${XDG_DATA_HOME:-$HOME/.local/share}/victory-proton/prefix
 res=1440 width= series_s= window= dlss=quality rr=1 fg=ready hdr= hdr_white=203 fps=1000 ui=band
 reflex=boost speed=1 card=auto budget= dxc= plain= null_sink= no_im= proton_log= fetch= dry=
 precompile= every= close_on_fault= minutes= check= amd= given=' ' tool=()
+steam_mode= steam_cmd=() steam_dd=
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/victory-proton
 sets=()
 # VICTORY_FETCH_MIRROR is read here, once, before the start clears every VICTORY_ variable of the shell
@@ -204,7 +237,7 @@ need() { [[ $# -ge 2 && -n $2 ]] || die "$1 needs a value"; }
 while (($#)); do
     # which options were asked for, whatever value they have: with --amd their defaults are other ones,
     # and a default is not told from the same word asked
-    case $1 in --dlss|--fg|--reflex) given+="$1 " ;; esac
+    case $1 in --dlss|--fg|--reflex|--prefix|--proton|--runner|--victory) given+="$1 " ;; esac
     case $1 in
         --game) need "$@"; game=$2; shift ;;
         --victory) need "$@"; victory=$2; shift ;;
@@ -238,6 +271,9 @@ while (($#)); do
         --close-on-fault) close_on_fault=1 ;;
         --minutes) need "$@"; minutes=$2; shift ;;
         --check) check=1 ;;
+        --steam) steam_mode=1 ;;
+        # Steam's command, whole: every word after the first -- is one word of it
+        --) steam_dd=1; shift; steam_cmd=("$@"); break ;;
         --precompile) precompile=1; if [[ ${2:-} == all ]]; then every=1; shift; fi ;;
         --tool) shift; (($#)) || die "--tool needs a command"; tool=("$@"); break ;;
         -h|--help) sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed -E '$d; s/^# ?//'; exit 0 ;;
@@ -245,6 +281,23 @@ while (($#)); do
     esac
     shift
 done
+
+# ---- --steam: what Steam chooses is not chosen here ----
+if [[ -n $steam_mode ]]; then
+    for s in --prefix --proton --runner --victory; do
+        [[ $given != *" $s "* ]] || die "$s chooses what Steam chooses (the prefix is STEAM_COMPAT_DATA_PATH, Proton and its runtime are Steam's, victory.exe is the game's target in Steam): no $s with --steam"
+    done
+    ((${#tool[@]} == 0)) || die "--tool is for a terminal, and takes everything after it, so it leaves no room for -- %command%: no --tool with --steam"
+    [[ -z $precompile ]] || die "--precompile is for a terminal, and --steam starts the title from Steam: no --precompile with --steam"
+    launch_options="the launch options in Steam must be: $0 --steam --game <the title's folder> [options] -- %command%"
+    [[ -n ${STEAM_COMPAT_DATA_PATH:-} ]] || die "--steam, and STEAM_COMPAT_DATA_PATH is not set: Steam sets it for a game that runs under Proton, so this is not a start from Steam, or the game's compatibility tool is not set to Proton (in its properties, Compatibility). $launch_options"
+    [[ $STEAM_COMPAT_DATA_PATH == /* ]] || die "STEAM_COMPAT_DATA_PATH is not an absolute path: $STEAM_COMPAT_DATA_PATH"
+    ((${#steam_cmd[@]})) || die "--steam has no command after --: Steam's own command line, %command%, goes there. $launch_options"
+    [[ ${steam_cmd[0]} != %command% ]] || die "the words after -- are the text %command%, which Steam did not replace: the launch options are only read by Steam, so start the game from Steam. $launch_options"
+    prefix=${STEAM_COMPAT_DATA_PATH%/}
+elif [[ -n $steam_dd ]]; then
+    die "-- (Steam's command) is for --steam: not an option here"
+fi
 
 # ---- what was asked ----
 one_of() { local what=$1 got=$2; shift 2; local v; for v; do [[ $got == "$v" ]] && return 0; done; die "$what is one of: $*"; }
@@ -579,6 +632,12 @@ game=$(realpath -- "$game")
 game_dir=$(dirname "$game")
 case $game_dir/ in "$repo"/*) die "the title's files must not be inside this repository (docs/asset-policy.md)" ;; esac
 
+if [[ -n $steam_mode ]]; then
+    # victory.exe is the game's target in Steam, which is the last word of its command (what follows %command%
+    # would come after it, and the launch options say nothing does). Where that word is no file, the usual places
+    # are looked in, for what is read of victory.exe's folder and its name; the command is run as it is either way.
+    if [[ -f ${steam_cmd[-1]} ]]; then victory=${steam_cmd[-1]}; else warn "the last word of Steam's command is no file ($(printf %q "${steam_cmd[-1]}")): victory.exe is looked for as without --steam, and Steam's command is run as it is"; fi
+fi
 if [[ -z $victory ]]; then
     for v in "$game_dir/victory.exe" "$repo/target/x86_64-pc-windows-msvc/release/victory.exe"; do
         if [[ -f $v ]]; then victory=$v; break; fi
@@ -591,17 +650,34 @@ steam=
 for s in "$HOME/.local/share/Steam" "$HOME/.steam/steam" "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"; do
     if [[ -d $s/steamapps ]]; then steam=$s; break; fi
 done
-if [[ -z $proton ]]; then
+# Steam's own Proton, where its command names one: the word `proton` that a verb follows. It is only read, for
+# the record and for --no-input-method; nothing is run from it but through Steam's own words.
+steam_proton_at=-1
+if [[ -n $steam_mode ]]; then
+    for ((i = 0; i < ${#steam_cmd[@]} - 1; i++)); do
+        if [[ ${steam_cmd[i]##*/} == proton && ${steam_cmd[i + 1]} =~ ^(waitforexitandrun|run)$ ]]; then steam_proton_at=$i; fi
+    done
+    ((steam_proton_at < 0)) || proton=$(dirname -- "${steam_cmd[steam_proton_at]}")
+fi
+if [[ -z $proton && -z $steam_mode ]]; then
     # one recorded build: the one the notes' runs were made with (docs/linux-proton.md)
     [[ -n $steam ]] && proton="$steam/steamapps/common/Proton - Experimental"
 fi
-[[ -n $proton && -f $proton/proton ]] || die "no Proton there: name its folder with --proton"
-if [[ -z $runner ]]; then
-    if command -v umu-run >/dev/null; then runner=umu; else runner=proton; fi
+if [[ -n $steam_mode ]]; then
+    runner=steam
+else
+    [[ -n $proton && -f $proton/proton ]] || die "no Proton there: name its folder with --proton"
+    if [[ -z $runner ]]; then
+        if command -v umu-run >/dev/null; then runner=umu; else runner=proton; fi
+    fi
+    [[ $runner != umu ]] || command -v umu-run >/dev/null || die "umu-run is not installed: --runner proton"
 fi
-[[ $runner != umu ]] || command -v umu-run >/dev/null || die "umu-run is not installed: --runner proton"
 if [[ -n $check ]]; then
-    say "files: $exe_name and victory.exe are there, Proton is there ($(tail -n 1 "$proton/version" 2>/dev/null || echo "no version file")), the runner is $runner"
+    if [[ -n $steam_mode ]]; then
+        say "files: $exe_name and victory.exe are there; Proton, its runtime and the prefix ($prefix) are Steam's and are not looked at, and Steam's command ($(printf '%q ' "${steam_cmd[@]}")) is not run"
+    else
+        say "files: $exe_name and victory.exe are there, Proton is there ($(tail -n 1 "$proton/version" 2>/dev/null || echo "no version file")), the runner is $runner"
+    fi
     check_this_pc
 fi
 
@@ -618,7 +694,10 @@ logs=$home_v/logs
 declare -a env_names=() env_values=()
 put() { env_names+=("$1"); env_values+=("$2"); }
 
-if [[ $runner == umu ]]; then
+if [[ $runner == steam ]]; then
+    # Steam has set the prefix and the build (STEAM_COMPAT_*, SteamAppId and the rest): nothing of it is set here
+    :
+elif [[ $runner == umu ]]; then
     put GAMEID umu-default
     put WINEPREFIX "$prefix"
     put PROTONPATH "$proton"
@@ -824,7 +903,22 @@ elif [[ -n $precompile ]]; then
 else
     program=("$victory" play "$(winpath "$game")" "${args[@]}")
 fi
-if [[ $runner == umu ]]; then run=(umu-run); else run=("$proton/proton" run); fi
+# what starts the program, in front of its arguments: its file, or Steam's whole command (a restart takes the
+# same words, in front of the request's arguments)
+program_head=("${program[0]}")
+reg_run=()
+if [[ $runner == steam ]]; then
+    # Steam's command is the program's file and what starts it; victory.exe's arguments follow it as they follow it
+    # without --steam. This script runs no Proton of its own: run is empty.
+    program_head=("${steam_cmd[@]}")
+    program=("${steam_cmd[@]}" "${program[@]:1}")
+    run=()
+    # a registry change goes through Steam's command as far as its Proton word, with `run` in place of the verb
+    ((steam_proton_at < 0)) || reg_run=("${steam_cmd[@]:0:steam_proton_at + 1}" run)
+else
+    if [[ $runner == umu ]]; then run=(umu-run); else run=("$proton/proton" run); fi
+    reg_run=("${run[@]}")
+fi
 
 # ---- F1's saved rows that are NVIDIA's (--amd) ----
 # LaunchAMD.bat's findstr takes these out of victory-settings.txt before a start, and this does the same to
@@ -948,7 +1042,11 @@ fetch_plan() {
 
 if [[ -n $dry ]]; then
     for i in "${!env_names[@]}"; do printf 'env %s=%s\n' "${env_names[$i]}" "${env_values[$i]}"; done
-    printf 'run %s\n' "${run[*]}"
+    if [[ $runner == steam ]]; then
+        printf "run Steam's command, the first %s arg lines (prefix %s, Steam's)\n" "${#steam_cmd[@]}" "$prefix"
+    else
+        printf 'run %s\n' "${run[*]}"
+    fi
     for a in "${program[@]}"; do printf 'arg %s\n' "$a"; done
     [[ -z $request ]] || printf 'restart request: %s (the program is given %s)\n' "$request" "$(winpath "$request")"
     [[ -z $close_on_fault ]] || printf 'close on the first stop sign: asks once the window of a process that holds %s, new since the start\n' "${victory##*/}"
@@ -958,6 +1056,11 @@ if [[ -n $dry ]]; then
     exit 0
 fi
 
+if [[ $runner == steam && ! -d $pfx/drive_c ]]; then
+    # Proton makes a prefix at its first start of the game, and the log folder and the record are made inside it here
+    # before that: what Proton does with a prefix that is half there is not known, so nothing is made
+    die "Steam's prefix is not made yet ($pfx has no drive_c): start the game once from Steam with the launch options empty (or %command% alone), close it, then put the launch options back"
+fi
 pc_checks
 
 for i in "${!env_names[@]}"; do export "${env_names[$i]}=${env_values[$i]}"; done
@@ -995,7 +1098,11 @@ if [[ -n $amd && ${#tool[@]} -eq 0 ]]; then
 fi
 if [[ -n $no_im ]]; then
     # several threads that open Wine's X11 input method at once corrupted the heap here (docs/linux-proton.md)
-    "${run[@]}" reg.exe add 'HKCU\Software\Wine\X11 Driver' /v UseXIM /t REG_SZ /d N /f >/dev/null 2>&1 || true
+    if ((${#reg_run[@]})); then
+        "${reg_run[@]}" reg.exe add 'HKCU\Software\Wine\X11 Driver' /v UseXIM /t REG_SZ /d N /f >/dev/null 2>&1 || true
+    else
+        warn "--no-input-method: Steam's command has no proton word followed by waitforexitandrun or run, so the input method is not set aside (nothing was run for it)"
+    fi
 fi
 
 # ---- the run record ----
@@ -1021,6 +1128,7 @@ masked() { local s=$1; s=${s//"$game_dir"/<the title\'s folder>}; s=${s//"$(winp
     if command -v vulkaninfo >/dev/null; then
         timeout 15 vulkaninfo --summary 2>/dev/null | grep -E '^\s*(deviceName|driverInfo)\s' | sed 's/^\s*/vulkan /' || true
     fi
+    [[ $runner != steam ]] || echo "prefix $(masked "$prefix") (STEAM_COMPAT_DATA_PATH, Steam's)"
     echo "proton $(tail -n 1 "$proton/version" 2>/dev/null || echo unknown), runner $runner"
     for c in vkd3d-proton dxvk nvapi; do echo "$c $(cat "$proton/files/lib/wine/$c/version" 2>/dev/null || echo unknown)"; done
     echo "victory.exe sha256 $(sha256sum "$victory" | cut -d' ' -f1)"
@@ -1196,7 +1304,7 @@ again() {
         preload) restart_note="the menu asked for a preload: it is not made from here (its precompile's limit on the card has not been tried), so this is a plain restart" ;;
         clear-shaders) restart_note="the menu asked for the shader caches to be cleared: this start is given VICTORY_CLEAR_SHADERS=1, so victory.exe deletes them before the title runs (this start only)" ;;
     esac
-    argv=("${program[0]}" "${req_args[@]}")
+    argv=("${program_head[@]}" "${req_args[@]}")
 }
 
 # {gate}>&- : the run must not hold the end of the pipe the watcher waits on, or it would not end
