@@ -975,6 +975,187 @@ take_out_rows() {
     mv -f -- "$out" "$f" || die "cannot put $out in the place of $f"
 }
 
+# ---- F1's saved rows that contradict this start's options ----
+# victory.exe lays victory-settings.txt over the launcher's options (play.rs settings), so a saved
+# row can silently turn DLSS, frame generation, resolution, console profile, Reflex, HDR or ray
+# tracing to something other than the options passed here. For --amd the six NVIDIA rows above are
+# taken out before the start, so they are skipped here; every other conflict is reported without
+# touching the file (non-AMD starts never modify victory-settings.txt).
+# Where the bytes go: read once in this process from $settings_file; nothing is written.
+settings_overrides=()
+check_saved_settings() {
+    local mode=$1 f=$settings_file line k v
+    settings_overrides=()
+    [[ -f $f ]] || return 0
+    if ! tr -d '\0' < "$f" | cmp -s - "$f"; then
+        if [[ -z $amd ]]; then
+            if [[ $mode == dry ]]; then
+                printf 'settings %s: holds a NUL byte, saved rows not checked\n' "$f"
+            else
+                warn "$f holds a NUL byte: saved rows not checked"
+            fi
+        fi
+        return 0
+    fi
+    local -A saved_map=() user_set=()
+    local s
+    for s in "${sets[@]}"; do
+        user_set[${s%%=*}]=1
+    done
+    # Matches play.rs parse_menu: split on first '=', trim blanks and trailing CR, keep only
+    # uppercase VICTORY_[A-Z0-9_]* names; last occurrence of a key wins.
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
+        [[ $line == *=* ]] || continue
+        k=${line%%=*}
+        v=${line#*=}
+        k=${k#"${k%%[![:space:]]*}"}
+        k=${k%"${k##*[![:space:]]}"}
+        v=${v#"${v%%[![:space:]]*}"}
+        v=${v%"${v##*[![:space:]]}"}
+        [[ $k =~ ^VICTORY_[A-Z0-9_]*$ ]] || continue
+        saved_map[$k]=$v
+    done < "$f"
+    # With --amd, take_out_rows strips the six NVIDIA rows before victory.exe runs.
+    if [[ -n $amd ]]; then
+        for k in "${nvidia_rows[@]}"; do unset 'saved_map[$k]'; done
+    fi
+
+    local eff_ss=$series_s eff_dlss=$dlss val saved_ss s_mode
+    if [[ -v saved_map[VICTORY_MENU_CONSOLE] ]]; then
+        val=${saved_map[VICTORY_MENU_CONSOLE]}
+        saved_ss=; [[ $val != series-s ]] || saved_ss=1
+        if [[ $saved_ss != "$eff_ss" ]]; then
+            if [[ -n $eff_ss ]]; then
+                settings_overrides+=("VICTORY_MENU_CONSOLE=$val (overrides --series-s)")
+            else
+                settings_overrides+=("VICTORY_MENU_CONSOLE=$val (overrides the Series X profile)")
+            fi
+            eff_ss=$saved_ss
+        fi
+    fi
+    if [[ -z $eff_ss && -v saved_map[VICTORY_MENU_RES] ]]; then
+        val=${saved_map[VICTORY_MENU_RES]}
+        case $val in
+            1440|1080to1440|4k|wide|ultrawide)
+                [[ $val == "$res" ]] || settings_overrides+=("VICTORY_MENU_RES=$val (overrides --res $res)") ;;
+        esac
+    fi
+    if [[ -v saved_map[VICTORY_MENU_DLSS] ]]; then
+        val=${saved_map[VICTORY_MENU_DLSS]}
+        case $val in
+            off|dlaa|quality|balanced|performance|ultraperformance)
+                [[ $val == "$dlss" ]] || settings_overrides+=("VICTORY_MENU_DLSS=$val (overrides --dlss $dlss)")
+                eff_dlss=$val ;;
+        esac
+    fi
+    if [[ -n $eff_ss && $eff_dlss != off && -v saved_map[VICTORY_MENU_S_RES] ]]; then
+        val=${saved_map[VICTORY_MENU_S_RES]}
+        s_mode=
+        case $val in
+            720) s_mode=quality ;;
+            626) s_mode=balanced ;;
+            540) s_mode=performance ;;
+            360) s_mode=ultraperformance ;;
+        esac
+        if [[ -n $s_mode && $s_mode != "$dlss" && $s_mode != "$eff_dlss" ]]; then
+            settings_overrides+=("VICTORY_MENU_S_RES=$val (sets Series S DLSS to $s_mode, overriding --dlss $dlss)")
+            eff_dlss=$s_mode
+        elif [[ -n $s_mode && $s_mode != "$dlss" && ! -v saved_map[VICTORY_MENU_DLSS] ]]; then
+            settings_overrides+=("VICTORY_MENU_S_RES=$val (sets Series S DLSS to $s_mode, overriding --dlss $dlss)")
+            eff_dlss=$s_mode
+        fi
+    fi
+    if [[ -v saved_map[VICTORY_MENU_FRAMEGEN] ]]; then
+        val=${saved_map[VICTORY_MENU_FRAMEGEN]}
+        local l_on=0 l_x=0 s_on=0 s_x=0
+        case $fg in
+            none|ready|off) l_on=0 ;;
+            fsr4) l_on=1 l_x=2 ;;
+            *) l_on=1 l_x=$fg ;;
+        esac
+        if [[ $val =~ ^[1-6]$ ]]; then
+            s_on=1 s_x=$val
+            [[ $s_x != 1 ]] || s_x=2
+        fi
+        if ((s_on == 0 && l_on == 1)); then
+            settings_overrides+=("VICTORY_MENU_FRAMEGEN=$val (turns frame generation off, overriding --fg $fg)")
+        elif ((s_on == 1 && l_on == 0)); then
+            settings_overrides+=("VICTORY_MENU_FRAMEGEN=$val (turns frame generation on at ${s_x}x, overriding --fg $fg)")
+        elif ((s_on == 1 && l_on == 1 && s_x != l_x)); then
+            settings_overrides+=("VICTORY_MENU_FRAMEGEN=$val (sets frame generation to ${s_x}x, overriding --fg $fg)")
+        fi
+    fi
+    if [[ -v saved_map[VICTORY_MENU_FG_TYPE] ]]; then
+        val=${saved_map[VICTORY_MENU_FG_TYPE]}
+        local l_type=auto
+        [[ $fg != fsr4 ]] || l_type=fsr4
+        case $val in
+            auto|dlss|fsr|fsr4)
+                [[ $val == "$l_type" ]] || settings_overrides+=("VICTORY_MENU_FG_TYPE=$val (overrides --fg $fg)") ;;
+        esac
+    fi
+    if [[ -v saved_map[VICTORY_MENU_FPS] ]]; then
+        val=${saved_map[VICTORY_MENU_FPS]}
+        if [[ $val =~ ^[1-9][0-9]{0,3}$ ]] && ((val >= 1 && val <= 1000 && val != fps)); then
+            settings_overrides+=("VICTORY_MENU_FPS=$val (overrides --fps $fps)")
+        fi
+    fi
+    # Non-VICTORY_MENU_* keys: applied over CLI options, but --set wins over the file on a fresh start.
+    if [[ $eff_dlss != off && -v saved_map[VICTORY_DLSS_RR] && ! -v user_set[VICTORY_DLSS_RR] ]]; then
+        val=${saved_map[VICTORY_DLSS_RR]}
+        local l_rr=1; [[ -n $rr ]] || l_rr=0
+        if [[ -n $val && $val != "$l_rr" ]]; then
+            if [[ -n $rr ]]; then
+                settings_overrides+=("VICTORY_DLSS_RR=$val (overrides Ray Reconstruction on)")
+            else
+                settings_overrides+=("VICTORY_DLSS_RR=$val (overrides --no-rr)")
+            fi
+        fi
+    fi
+    if [[ $reflex == off && -v saved_map[VICTORY_REFLEX] && ! -v user_set[VICTORY_REFLEX] ]]; then
+        val=${saved_map[VICTORY_REFLEX]}
+        [[ -z $val ]] || settings_overrides+=("VICTORY_REFLEX=$val (overrides --reflex off)")
+    fi
+    if [[ -n $window && -v saved_map[VICTORY_FULLSCREEN] && ! -v user_set[VICTORY_FULLSCREEN] ]]; then
+        val=${saved_map[VICTORY_FULLSCREEN]}
+        [[ -z $val || $val == 0 ]] || settings_overrides+=("VICTORY_FULLSCREEN=$val (overrides --window)")
+    fi
+    if [[ -v saved_map[VICTORY_HDR] && ! -v user_set[VICTORY_HDR] ]]; then
+        val=${saved_map[VICTORY_HDR]}
+        if [[ -n $hdr && ( -z $val || $val == 0 ) ]]; then
+            settings_overrides+=("VICTORY_HDR=$val (turns HDR off, overriding --hdr)")
+        elif [[ -z $hdr && $val == 1 ]]; then
+            settings_overrides+=("VICTORY_HDR=1 (turns HDR on, overriding no --hdr)")
+        fi
+    fi
+    if [[ -n $hdr && -v saved_map[VICTORY_HDR_WHITE] && ! -v user_set[VICTORY_HDR_WHITE] ]]; then
+        val=${saved_map[VICTORY_HDR_WHITE]}
+        [[ -z $val || $val == "$hdr_white" ]] || settings_overrides+=("VICTORY_HDR_WHITE=$val (overrides --hdr-white $hdr_white)")
+    fi
+    if [[ -z $rt_hw && -v saved_map[VICTORY_RT_HW] && ! -v user_set[VICTORY_RT_HW] ]]; then
+        val=${saved_map[VICTORY_RT_HW]}
+        [[ -z $val ]] || settings_overrides+=("VICTORY_RT_HW=$val (overrides --speed $speed)")
+    fi
+    if [[ -z $rt && -v saved_map[VICTORY_RT_NATIVE] && ! -v user_set[VICTORY_RT_NATIVE] ]]; then
+        val=${saved_map[VICTORY_RT_NATIVE]}
+        [[ -z $val || $val == 0 ]] || settings_overrides+=("VICTORY_RT_NATIVE=$val (overrides --speed $speed)")
+    fi
+
+    ((${#settings_overrides[@]} > 0)) || return 0
+    local o
+    if [[ $mode == dry ]]; then
+        for o in "${settings_overrides[@]}"; do
+            printf 'settings override: %s\n' "$o"
+        done
+        printf 'settings override note: F1'"'"'s saved file (%s) goes over these options; change them in F1 or remove the rows from that file\n' "$f"
+    else
+        for o in "${settings_overrides[@]}"; do
+            warn "F1's saved file ($f) goes over this start's options: $o (change it in F1 or remove that row from the file)"
+        done
+    fi
+}
+
 # ---- --fetch ----
 # What --fetch calls for this start, planned above where each need is looked at (fetch_dlss, fetch_rr,
 # fetch_dxc, fetch_amd, fetch_notes), in this order: NVIDIA's, Microsoft's, AMD's. A script is called only
@@ -1052,6 +1233,7 @@ if [[ -n $dry ]]; then
     [[ -z $close_on_fault ]] || printf 'close on the first stop sign: asks once the window of a process that holds %s, new since the start\n' "${victory##*/}"
     [[ -z $minutes ]] || printf 'close after %s minutes: asks once the window of a process that holds %s, new since the start\n' "$minutes" "${victory##*/}"
     [[ -z $amd || ${#tool[@]} -gt 0 ]] || take_out_rows dry
+    [[ ${#tool[@]} -gt 0 ]] || check_saved_settings dry
     [[ -z $fetch ]] || fetch_plan dry
     exit 0
 fi
@@ -1096,6 +1278,9 @@ if [[ -n $amd && ${#tool[@]} -eq 0 ]]; then
     take_out_rows do
     [[ -z $rows_gone ]] || say "--amd: took NVIDIA's rows out of what F1 saved ($settings_file): $rows_gone"
 fi
+if [[ ${#tool[@]} -eq 0 ]]; then
+    check_saved_settings do
+fi
 if [[ -n $no_im ]]; then
     # several threads that open Wine's X11 input method at once corrupted the heap here (docs/linux-proton.md)
     if ((${#reg_run[@]})); then
@@ -1133,6 +1318,9 @@ masked() { local s=$1; s=${s//"$game_dir"/<the title\'s folder>}; s=${s//"$(winp
     for c in vkd3d-proton dxvk nvapi; do echo "$c $(cat "$proton/files/lib/wine/$c/version" 2>/dev/null || echo unknown)"; done
     echo "victory.exe sha256 $(sha256sum "$victory" | cut -d' ' -f1)"
     echo "commit $(git -C "$repo" rev-parse --short HEAD 2>/dev/null || echo unknown) (of this script's checkout)"
+    if ((${#settings_overrides[@]} > 0)); then
+        printf 'settings overrides: %s\n' "$(IFS='; '; echo "${settings_overrides[*]}")"
+    fi
     for i in "${!env_names[@]}"; do echo "set $(masked "${env_names[$i]}=${env_values[$i]}")"; done
     for a in "${program[@]}"; do echo "argument $(masked "$a")"; done
 } > "$record"

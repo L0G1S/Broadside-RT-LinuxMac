@@ -2316,5 +2316,112 @@ class PlayProton(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("--set VICTORY_RESTART_FILE=<a file> is refused", r.stderr)
 
+    # ---- F1's saved settings conflicts ----
+
+    def test_saved_settings_conflicts_are_shown_in_dry_run_and_warned_at_start(self):
+        # Run 7 and Run 8 shape: CRLF file written by F1 overriding DLSS, FG, Reflex, window and speed
+        raw = (
+            b"# Saved by the F1 menu\r\n"
+            b"VICTORY_MENU_DLSS=off\r\n"
+            b"VICTORY_MENU_FRAMEGEN=0\r\n"
+            b"VICTORY_RT_HW=1\r\n"
+            b"VICTORY_REFLEX=on\r\n"
+            b"VICTORY_FULLSCREEN=1\r\n"
+        )
+        f = self.settings_file(raw)
+        opts = ("--series-s", "--fg", "2", "--reflex", "off", "--window")
+        r_dry = self.run_it(*opts, dlss="quality", dry=True)
+        self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+        self.assertEqual(f.read_bytes(), raw, "dry run leaves victory-settings.txt untouched")
+        for needle in (
+            "settings override: VICTORY_MENU_DLSS=off (overrides --dlss quality)",
+            "settings override: VICTORY_MENU_FRAMEGEN=0 (turns frame generation off, overriding --fg 2)",
+            "settings override: VICTORY_REFLEX=on (overrides --reflex off)",
+            "settings override: VICTORY_FULLSCREEN=1 (overrides --window)",
+            "settings override: VICTORY_RT_HW=1 (overrides --speed 1)",
+            "settings override note:",
+        ):
+            self.assertIn(needle, r_dry.stdout)
+
+        # Real start needs DLSS files present when --dlss quality is asked
+        self.put_files(self.dlss_folder(), self.BASE)
+        r = self.run_it(*opts, dlss="quality")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(f.read_bytes(), raw, "non-AMD start leaves victory-settings.txt untouched")
+        for key in ("VICTORY_MENU_DLSS=off", "VICTORY_MENU_FRAMEGEN=0", "VICTORY_REFLEX=on", "VICTORY_FULLSCREEN=1", "VICTORY_RT_HW=1"):
+            self.assertIn(key, r.stderr)
+        rec = next(self.logs().glob("run-record-*.txt")).read_text()
+        self.assertIn("settings overrides:", rec)
+        self.assertIn("VICTORY_MENU_DLSS=off", rec)
+
+    def test_saved_settings_matching_options_or_overridden_by_set_say_nothing(self):
+        raw = (
+            b"VICTORY_MENU_CONSOLE=series-s\r\n"
+            b"VICTORY_MENU_DLSS=off\r\n"
+            b"VICTORY_MENU_DLSS=quality\r\n"
+            b"VICTORY_MENU_S_RES=720\r\n"
+            b"VICTORY_MENU_FRAMEGEN=0\r\n"
+            b"VICTORY_MENU_FPS=1000\r\n"
+            b"VICTORY_DLSS_RR=1\r\n"
+            b"VICTORY_REFLEX=on\r\n"
+            b"VICTORY_RT_HW=1\r\n"
+        )
+        self.settings_file(raw)
+        # Matching options + --set overriding the non-MENU keys -> zero conflicts
+        r = self.run_it(
+            "--series-s", "--fg", "ready", "--reflex", "off",
+            "--set", "VICTORY_REFLEX=off", "--set", "VICTORY_RT_HW=",
+            dlss="quality", dry=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("settings override", r.stdout)
+
+    def test_saved_settings_series_s_res_hdr_and_console_conflicts(self):
+        raw = (
+            b"VICTORY_MENU_CONSOLE=series-x\n"
+            b"VICTORY_MENU_RES=4k\n"
+            b"VICTORY_MENU_FPS=60\n"
+            b"VICTORY_HDR=\n"
+            b"VICTORY_DLSS_RR=0\n"
+        )
+        self.settings_file(raw)
+        r = self.run_it("--series-s", "--res", "1440", "--fps", "1000", "--hdr", dlss="quality", dry=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for needle in (
+            "VICTORY_MENU_CONSOLE=series-x (overrides --series-s)",
+            "VICTORY_MENU_RES=4k (overrides --res 1440)",
+            "VICTORY_MENU_FPS=60 (overrides --fps 1000)",
+            "VICTORY_HDR= (turns HDR off, overriding --hdr)",
+            "VICTORY_DLSS_RR=0 (overrides Ray Reconstruction on)",
+        ):
+            self.assertIn(needle, r.stdout)
+
+        # Series S S_RES mapping overrides --dlss even when VICTORY_MENU_DLSS is absent
+        self.settings_file(b"VICTORY_MENU_S_RES=360\nVICTORY_HDR=1\n")
+        r2 = self.run_it("--series-s", dlss="performance", dry=True)
+        self.assertIn("VICTORY_MENU_S_RES=360 (sets Series S DLSS to ultraperformance, overriding --dlss performance)", r2.stdout)
+        self.assertIn("VICTORY_HDR=1 (turns HDR on, overriding no --hdr)", r2.stdout)
+
+    def test_saved_settings_check_skips_amd_stripped_rows_and_tools_and_nul_bytes(self):
+        raw = b"VICTORY_MENU_DLSS=quality\nVICTORY_RT_HW=1\nVICTORY_HDR=1\n"
+        self.settings_file(raw)
+        r_amd = self.run_it("--amd", dlss=None, dry=True)
+        self.assertEqual(r_amd.returncode, 0, r_amd.stderr)
+        self.assertNotIn("settings override: VICTORY_MENU_DLSS", r_amd.stdout)
+        self.assertNotIn("settings override: VICTORY_RT_HW", r_amd.stdout)
+        self.assertIn("settings override: VICTORY_HDR=1", r_amd.stdout)
+
+        r_tool = subprocess.run(self.command("--dry-run", "--tool", "config", dry=False), env=self.environment(),
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(r_tool.returncode, 0, r_tool.stderr)
+        self.assertNotIn("settings override", r_tool.stdout)
+
+        nul = b"VICTORY_MENU_DLSS=off\n\0VICTORY_HDR=1\n"
+        f = self.settings_file(nul)
+        r_nul = self.run_it(dlss="off")
+        self.assertEqual(r_nul.returncode, 0, r_nul.stderr)
+        self.assertIn("holds a NUL byte: saved rows not checked", r_nul.stderr)
+        self.assertEqual(f.read_bytes(), nul)
+
 if __name__ == "__main__":
     unittest.main()
