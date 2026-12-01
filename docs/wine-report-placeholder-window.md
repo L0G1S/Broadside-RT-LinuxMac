@@ -37,9 +37,9 @@ Seen running:
   thread lost 3.0 to 3.6 million writes of 63 to 71 million.
 - Wine 11.22 Staging, on a laptop, no display, a prefix of its own:
   `replace.c` below, three runs (numbers further down). It was also run twice
-  in another prefix, with 14.3 and 13.7 million reads that were not the
-  constant of about 300 million, all zero; the record of those two runs does
-  not say which Wine build it was.
+  in another prefix by a second person's check, on the same Wine 11.22
+  Staging, with 14.3 and 13.7 million reads that were not the constant of
+  about 300 million, all zero.
 - Proton Experimental 11.0 (11.0-20261123b): `replace.c` was not run. One
   test of an application's own memory code, which rests on the same behaviour,
   failed 6 of 6 starts there.
@@ -184,14 +184,22 @@ Controls, all on Wine 11.22 Staging:
   access to give (see below): 0 wrong in 3 runs of 20,000 rounds on 11.22,
   and 0 in 3 runs on 10.0. The same program with a committed section: wrong
   in every run.
+- In the application whose test fails, the same change made for real: its
+  sections made `SEC_RESERVE` and committed whole once. Its test of a thread
+  using a page while the neighbours are mapped again failed 50 of 50 on 11.22
+  Staging and 6 of 6 under Proton Experimental 11.0 without the change, and
+  passed 250 of 250 and 30 of 30 with it. (That costs the application a
+  server request at each query or protection change of such a view, which is
+  why it is not a fix for it.)
 - A read of the same word that is made once, at a moment of its own and not
   made again: of 20,000 rounds, 4,364 to 5,922 faulted and 811 to 1,009 read
   zero without a fault, on 11.22. About one access in six or seven that does
   not meet the view meets zero-filled memory and no fault.
 
 How long the window is: a shim under ntdll's unix side (below) timed the
-calls on 11.22, in six runs of the application test. The address was away, faulting, for 20 to 24 microseconds on
-average; then open for 2.1 to 2.7 microseconds on average, mostly 1 to 4,
+calls on 11.22, in six runs of the application test. The address was away,
+faulting, for 20 to 24 microseconds on average; then open for 2.1 to 2.7
+microseconds on average, mostly 1 to 4,
 between the end of the `mprotect` and the return of the `mmap`; 27 to 43
 nanoseconds between the two calls. With the machine loaded, spans of zero
 reads up to 0.07 to 0.44 ms were seen in the longer program, and 1.2 ms in an
