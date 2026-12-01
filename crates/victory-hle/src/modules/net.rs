@@ -333,7 +333,7 @@ pub extern "system" fn WSAConnectByList(
     timeout: *const c_void,
     reserved: *mut c_void,
 ) -> i32 {
-    let mut given = "no list".to_owned();
+    let mut candidates = None;
     if !list.is_null() {
         // SAFETY: the title passes a `SOCKET_ADDRESS_LIST`.
         let entries = unsafe {
@@ -346,14 +346,22 @@ pub extern "system" fn WSAConnectByList(
         {
             return 0;
         }
-        given = entries
-            .iter()
-            .map(|e| shown(socket_addr(e.addr, e.len)))
-            .collect::<Vec<_>>()
-            .join(",");
+        candidates = Some(entries);
     }
     static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !host_has(&HAS, "WSAConnectByList") {
+        // The text of the line is made here, where it is used, and not before
+        // the host is asked.
+        let given = candidates.map_or_else(
+            || "no list".to_owned(),
+            |entries| {
+                entries
+                    .iter()
+                    .map(|e| shown(socket_addr(e.addr, e.len)))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            },
+        );
         once("the host lacks WSAConnectByList, connect refused", given);
         wsa_error(WSAEOPNOTSUPP);
         return 0;
