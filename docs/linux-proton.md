@@ -1136,34 +1136,43 @@ run on the laptop, seven in every run, and
 30 runs. The 8 that "Under Wine, without a card" gives for `victory-hle` is one
 run's count.
 
-**Under Wine, the processes of the warm have a log file each.** The warm
-(`victory warm`, and the precompile that calls it) starts child processes, and
-each inherited `VICTORY_LOG_FILE` and appended to the parent's log. Wine's
-append is two steps (see "Under Wine, without a card"), so children appending at
-once wrote over each other. Only under Wine (`on_wine()`; no switch), each child
-is now given `warm-<the parent log's name>-<slot>.log` beside the parent's log.
-A slot is the lowest free number and is held until the child's process has ended
-(both places that start one wait for it before they return), so a file has one
-writer at a time and there are as many files as children at once; a later child
-appends to the file of an earlier one. The parent's log says where, in one line,
-the first time. Files whose parent log `play` has since pruned are removed then
-(only names of exactly that shape). The names do not begin with the logs' own
-prefix, so `play`'s keeping of the newest thirty logs and the soak's search by
-that prefix pass them by. Nothing in the log's writer changed. On Windows the
-children get the parent's environment as before, and with no log file named
-none of this runs.
+**Under Wine, with `VICTORY_WARM_CHILD_LOGS=1`, the processes of the warm have a
+log file each.** The warm (`victory warm`, and the precompile that calls it)
+starts child processes, and each inherits `VICTORY_LOG_FILE` and appends to the
+parent's log. Wine's append is two steps (see "Under Wine, without a card"), so
+children appending at once write over each other. That is still so by default:
+the change is behind a switch that is off unless it is exactly `1`, and without
+it nothing differs from before, under Wine too. The launcher does not set it.
+With the switch, and only under Wine (`on_wine()`; on Windows an append is one
+step and the switch does nothing), each child is given
+`warm-<the parent log's name>-<slot>.log` beside the parent's log. A slot is the
+lowest free number and is held until the child's process has ended (both places
+that start one wait for it before they return), so a file has one writer at a
+time and there are as many files as children at once; a later child appends to
+the file of an earlier one. The parent's log says where, in one line, the first
+time. Files whose parent log `play` has since pruned are removed then (only
+names of exactly that shape). The names do not begin with the logs' own prefix,
+so `play`'s keeping of the newest thirty logs and the soak's search by that
+prefix pass them by. Nothing in the log's writer changed. The switch reaches a
+precompile as `--set VICTORY_WARM_CHILD_LOGS=1`; `docs/architecture.md` has it
+beside the warm's other switches.
 
 Shown: eight processes writing 150 long lines each through the layer's own
 writer, in a new test (`children_with_a_log_each_write_whole_lines`): every line
 whole with a file each; with one file for all, 143 to 147 of 150 lines a child
 survived in 20 of 20 runs. The control: with every child handed slot 0, three
-tests fail (8,296 torn lines or short files). The warm's tests passed in three
-runs of the committed program. Five more tests cover the name, the slots,
-Windows and a run without a log file, and the one line and the tidying. **Not
-covered by a test:** the two lines that pass the file to a real child (no test
-starts one). **No real warm was run**, so the files have not been seen beside a
-run's log. Not this: `warm-giants-begun.txt`, where up to four threads of one
-process append, is another race and is left.
+tests fail (8,296 torn lines or short files). The switch, each case in a process
+of its own because it is read once: with `1` under Wine the files, the slots and
+the one line; unset, and set to `0`, no file, no slot, the parent's log
+untouched and a file left in the folder still there. Two controls: with the
+switch's check taken out the unset case fails, and with any value taken for on
+the `0` case fails. The warm's tests passed in three runs of the committed
+program. Other tests cover the name, the slots, a run without a log file, and
+the one line and the tidying. **Not covered by a test:** the two lines that pass
+the file to a real child (no test starts one), and Windows, whose branch of the
+tests was not run there. **No real warm was run**, so the files have not been
+seen beside a run's log. Not this: `warm-giants-begun.txt`, where up to four
+threads of one process append, is another race and is left.
 
 **Making the pipelines ahead: what reading the code found.** Nothing was
 started; the launcher's `--dry-run` was run for each of the two steps of the
@@ -1210,4 +1219,5 @@ on a runner and of tests that failed by chance.
 **Not run:** the workflow's changes on any runner; a real warm or precompile,
 and so the child's log files beside a real log; anything on a graphics card;
 anything on Windows, where the warm's new code answers none by its own check
-(a test of that is written for Windows and was not run there).
+(a test of that is written for Windows and was not run there); the warm's
+switch in a real run.
