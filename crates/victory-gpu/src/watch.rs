@@ -1812,7 +1812,18 @@ thread_local! {
 /// before: what is read-only for another reason than ours faults `most`
 /// times more and is then looked at as it always was.
 fn again(at: usize, most: u32) -> bool {
-    again_at(at, most, std::time::Instant::now())
+    again_counted(&crate::remap_meets::MEETS, at, most)
+}
+
+/// [`again`], with the write that is sent back counted in `meets` if a change of mapping is under
+/// way (`VICTORY_REMAP_MEETS=1`, off by default: unset, this is one read of the cached switch,
+/// and only for a write that is sent back).
+fn again_counted(meets: &crate::remap_meets::Meets, at: usize, most: u32) -> bool {
+    let sent_back = again_at(at, most, std::time::Instant::now());
+    if sent_back {
+        meets.unasked(changes);
+    }
+    sent_back
 }
 
 fn again_at(at: usize, most: u32, now: std::time::Instant) -> bool {
@@ -4457,6 +4468,9 @@ pub(crate) fn install() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     // SAFETY: the handler only touches our guard state and protections.
     ONCE.call_once(|| unsafe {
+        // `VICTORY_REMAP_MEETS` is read here, once, so that the handler (`again`) finds it read
+        // and takes no environment lock in a fault.
+        let _ = crate::remap_meets::on();
         AddVectoredExceptionHandler(1, Some(on_write));
     });
 }
@@ -7385,6 +7399,28 @@ mod ask_holds {
         .join()
         .expect("spawned thread completes");
         assert!(!super::again_at(addr_b, 1, t0 + Duration::from_millis(2)));
+    }
+
+    /// A write sent back unasked while the runtime holds a change of mapping is counted in the
+    /// count of meetings (`VICTORY_REMAP_MEETS`, here a count of the test's own that is on); a write
+    /// that is not sent back (the retries of an address are used up) is not.
+    #[test]
+    fn a_write_sent_back_unasked_in_a_change_is_counted() {
+        let meets = crate::remap_meets::Meets::new(|| true);
+        let at = 0x1000_2000usize;
+        let held = super::title_memory_remapping();
+        assert!(super::again_counted(&meets, at, 1));
+        assert_eq!(meets.figures().unasked, 1);
+        // The address's one retry is used up: it is asked about, and is not counted.
+        assert!(!super::again_counted(&meets, at, 1));
+        assert_eq!(meets.figures().unasked, 1);
+        drop(held);
+        // And with the switch off, not a count more, in a change or not.
+        let off = crate::remap_meets::Meets::new(|| false);
+        let held = super::title_memory_remapping();
+        assert!(super::again_counted(&off, at + 0x1000, 1));
+        drop(held);
+        assert_eq!(off.figures(), Default::default());
     }
 }
 
