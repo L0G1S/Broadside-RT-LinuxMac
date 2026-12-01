@@ -1,3 +1,7 @@
+> This is the README of upstream's Broadside-RT as this fork had it until 2026-11-30, kept whole as the
+> reference for Windows and for everything this fork has not changed. Only its relative links were changed.
+> This fork: [README](../README.md).
+
 # Broadside-RT
 
 > **A developer tool.** Broadside-RT is for developers who want to run and test Xbox Series builds they built or

@@ -101,7 +101,7 @@ card tens of milliseconds a pass (`shadow.rs:180-187`).
 
 The plan is upstream issue 3703, written against Marvisak's `main` at
 `63bcca4`. That is a different tree from this one, which stands on foxhound
-(`README.md`, "The base since 2026-11-26"). Three of its premises are true
+(`docs/README-broadside-rt.md`, "The base since 2026-11-26"). Three of its premises are true
 of upstream and not of this tree.
 
 **"`Host::execute` waits with `WaitForSingleObject(INFINITE)` after every
