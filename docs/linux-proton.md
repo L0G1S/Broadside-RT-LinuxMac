@@ -1225,7 +1225,7 @@ switch in a real run.
 ## Wave 5: a hazard in Wine's placeholders, a first runner's run (2026-11-30, night)
 
 The fifth wave of the Linux work. Nothing in it started the title, touched a
-graphics card or ran on Windows, and nothing was pushed. Its aim was to end or
+graphics card or ran on Windows. Its aim was to end or
 explain the 31 tests that fail under Wine, so that the Linux job's test step
 could one day be a check that is held to. Each item was made on its own branch
 and checked by itself, then seven of the branches were merged into one
@@ -1412,7 +1412,9 @@ laptop differs from the runner in two:
 
 - The font test fails on the runner and passes in the copy. In the copy the
   only font has the signs the test asks for (see the font below).
-- `cache_paths` fails in the copy alone. It was not looked into.
+- `cache_paths` fails in the copy alone: its folder has letters outside ASCII
+  and the copy has no UTF-8 locale (on the laptop the test fails the same way
+  with `LC_ALL=C` and passes with a UTF-8 locale).
 - `clzero` fails on the runner alone; it skips in the copy and passes on the
   laptop (see below).
 - The XMA2 voice test fails on the laptop alone; it skips on the runner.
@@ -1540,8 +1542,9 @@ changes.**
   switch set for every program no result differs from the tree's known ones.
   **The count's first finding: 98 of `victory-shader`'s 617 passing tests skip
   for lack of a device**: about one in six (computed) is counted as a pass and
-  ran nothing on a card. (In the merged tree below the count is 95; the
-  difference was not looked into.) In that run
+  ran nothing on a card. (In the merged tree below the count is 95: with DXC
+  beside the programs three shader tests that validate with it run, two of
+  `cube_lod_tests` and `constant_color_validates`.) In that run
   `victory-hle`'s program did not end and was stopped by the step's 15 minutes:
   the XMA2 call's hang on a PC with a sound device, which the test change above
   ends.
