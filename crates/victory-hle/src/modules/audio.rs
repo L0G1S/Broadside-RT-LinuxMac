@@ -1318,6 +1318,10 @@ mod tests {
     /// tests share the heap, so the counts are lower bounds.)
     #[test]
     fn heap_state_counts_each_heap() {
+        // It allocates from the one heap too: unlocked, its block can sit in
+        // a range `heap_reuses_freed_addresses` has just freed and expects
+        // back whole.
+        let _serial = lock(&CONTEXT_TESTS);
         let mut ptr = std::ptr::null_mut();
         assert_eq!(ApuAlloc(&mut ptr, std::ptr::null_mut(), 100, 64, 2), S_OK);
         let mut state = ApuHeapState::default();
