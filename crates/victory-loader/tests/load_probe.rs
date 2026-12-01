@@ -37,6 +37,23 @@ fn build_probe() -> PathBuf {
     target.join("debug").join("hle_probe.dll")
 }
 
+/// Whether the cargo this program was built by can be started and builds for Windows. The
+/// fixture is built for the host (no `--target`) and its library is loaded here, so a cargo
+/// whose host is not Windows would build a library this process cannot load. Decided by what
+/// the cargo says of itself (`cargo -vV`, its `host:` line) and not by what system this is:
+/// under Wine the path baked in by the build is the build machine's Linux cargo, which either
+/// cannot be started (the laptop: invalid handle; the container: path not found) or, where
+/// Wine starts such a file, answers with a Linux host.
+fn cargo_builds_for_windows() -> bool {
+    let Ok(out) = Command::new(env!("CARGO")).arg("-vV").output() else {
+        return false;
+    };
+    out.status.success()
+        && String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|l| l.strip_prefix("host:").is_some_and(|h| h.contains("windows")))
+}
+
 extern "system" fn fake_xgameruntime_initialize() -> i32 {
     0x1234
 }
@@ -98,6 +115,10 @@ fn host(dll: &str, name: &str) -> Option<usize> {
 
 #[test]
 fn loads_binds_and_calls_probe() {
+    if !cargo_builds_for_windows() {
+        eprintln!("skipping: no cargo that builds for Windows can be started here, and the fixture is built by it");
+        return;
+    }
     let dll = build_probe();
     let original = std::fs::read(&dll).unwrap();
     let prepared = prepare(&original).unwrap();
