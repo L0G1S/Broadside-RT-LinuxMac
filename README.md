@@ -22,17 +22,20 @@ versions and what was not checked, is [docs/linux-proton.md](docs/linux-proton.m
 | PC and run | Frame rate | How it ended |
 |---|---|---|
 | RTX 4090, Arch, i9-14900KF: played for hours over two days, runs of 9 to 16 minutes measured | 25 to 28 fps headless in the prologue; about 20 in play at 1440p, with DLSS frame generation doubling what is shown | runs ended by `Xid 13` or `Xid 109` after 2 to 14 minutes until one setting was changed; a cutscene faulted (`Xid 31`) until another |
-| RTX 5070 Laptop (8 GB), Nobara, Series S profile, DLSS and frame generation off: four starts of up to ten minutes | median 3.1, 7.7, 6.3 and 7.7 fps (run 1 to 4) | ten minutes; `Xid 13` after 7 min 21 s; `Xid 109` after 8 min 26 s; ten minutes |
+| RTX 5070 Laptop (8 GB), Nobara, Series S profile, DLSS and frame generation off: six starts of up to ten minutes | median 3.1, 7.7, 6.3, 7.7 and 7.7 fps (runs 1 to 4 and 6) | ten minutes; `Xid 13` after 7 min 21 s; `Xid 109` after 8 min 26 s; ten minutes; ten minutes (run 6) |
 
 - On the 4090 PC, with `VK_NV_raw_access_chains` off there was no `Xid 13` or `109` in two runs of 16 minutes, six of
   9 to 10 and some hours of play, and with `no_descriptor_heap` four of four runs passed the cutscene; the launcher
   sets both. Single frames in the slow scenes took 100 to 400 ms, nearly all on the submitting thread asking the
   write watch what the title wrote, and in one run of four the rate fell to 0.2 fps for minutes.
-- On the laptop the card was full in all four runs (7.76 of 8.15 GB), the long frames were pipelines made for the
-  first time, and the kernel logged a failed mapping of the card's memory 2 min 55 s before the first fault and 3 min
-  32 s before the second, in neither of the other runs. The record says that four runs show no cause. A fifth start,
-  ended by the user closing its window after 2 min 50 s, went through the orderly end and left no line of the card
-  in the kernel's log.
+- On the laptop the card was full in all runs (7.76 of 8.15 GB), in the first four the long frames were pipelines
+  made for the first time, and the kernel logged a failed mapping of the card's memory 2 min 55 s before the first
+  fault and 3 min 32 s before the second, in neither of the other runs. The record says that four runs show no
+  cause. A fifth start, ended by the user closing its window after 2 min 50 s, went through the orderly end and
+  left no line of the card in the kernel's log. A sixth (a newer build, a warm prefix, the laptop's own panel: a
+  playtest, not run 4 again) ran its ten minutes with no line of the card either, but the rate fell to 2.6 to 3.8
+  fps in its last two minutes; by the tester's eye the picture was the best so far, with far fewer errors, and the
+  slowdowns remain. Two of the five ten-minute runs ended in a card fault; one clean run does not make it stable.
 - The plan's own definition of stable (ten runs of 30 minutes and one of two hours without a device loss, on two PCs,
   and more) is not met: the soak script exists and has not been run with the real launcher and the title
   ([What "stable" means](docs/linux-macos-plan.md#what-stable-means), [docs/linux-proton.md](docs/linux-proton.md)).

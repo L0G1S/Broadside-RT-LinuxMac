@@ -1708,3 +1708,117 @@ The run that would say whether the window has anything to do with the card's
 faults is one of the title with `VICTORY_WINE_RESERVED_SECTIONS=1` and
 `VICTORY_REMAP_MEETS=1`, through the launcher's `--set`, with its forecast
 written down first.
+
+## Run 6 on the 8 GB laptop (2026-12-01)
+
+A sixth start of the title on the laptop of the section "Runs on an 8 GB
+laptop", run for ten minutes and ended by the launcher's time limit. It is a
+playtest of where `main` stands, not an experiment. It differs from run 4 in
+more than one thing: the build (a release build of `main` at `630bbe8`, which
+has the fifth wave's changes, where run 4 was `50654c6`), the prefix (a copy of
+the one runs 4 and 5 had used, so its shader translations and its pipeline
+library were there, where run 4's was new), the screen (the laptop's own panel
+on the AMD card, as in run 5, so every frame is copied across to be shown, and
+the launcher said so; runs 1 to 4 had a monitor on the NVIDIA card's port), the
+count switched on, and a PC that had been restarted seven minutes before. What
+it shows is what these together do, not what any one of them does.
+
+**What ran.** `scripts/play-proton.sh` with run 4's settings (Series S
+profile, DLSS and frame generation off, a window, Reflex off, a budget of
+4,900 MB), `--close-on-fault`, `--minutes 10`, and `--set
+VICTORY_REMAP_MEETS=1`, which only counts (see "Wave 5, the second set"). `VICTORY_WINE_RESERVED_SECTIONS` was not set. Proton Experimental as
+before, NVIDIA 620.70.06, the driver's cache as it was. The launcher asked the
+window to close at ten minutes and ended with status 0; the orderly end ran
+through every step at 0 ms and said that nothing of ours was left in flight.
+The dump's files were the same afterwards (109 files, names, sizes and times).
+DLSS was off (`--dlss off`), and NVIDIA's files for it were not in the run's
+folder.
+
+| Run | What was its own | Frames a second | Slowest line | RAM free, at the start and at least | Pipelines being made, at most | Ended |
+|---|---|---|---|---|---|---|
+| 6 | the build, the warm prefix, the panel on the AMD card, a count | 7.7 (0.6 to 62.6) | 1.6 s | 27 and 4.6 GB | 2 | ten minutes, by the time limit |
+
+(Counted as for the table above: the median, the least and the most of the
+layer's own lines from 60 s after the first of them with 500 draws or more, 86
+lines; the same way applied to runs 1 to 4 gives that table's numbers. The most,
+62.6, is one line of 247 draws a frame; the next is 12.7. The tool
+`scripts/summarize-frame-log.py` reads 7.4 (95 samples of 1,000 draws or more)
+and 7.7 for run 4 with the same arguments. The slowest line is taken over the
+whole run, as the table's was.)
+
+**What was seen in the log.**
+
+- **No fault.** No line of the card in the kernel's log from the start to the
+  end, no error and no panic in the layer's (268 warnings), the card's
+  memory at most 7,763 MB. That is one more clean ten minutes and nothing about
+  why the others were not. Of the five ten-minute runs, runs 1 to 4 and this
+  one, two ended in a card fault (`Xid 13`, `Xid 109`) and three did not.
+  **One clean run does not change the record's statement that the title is not
+  stable on this laptop**; the five are three clean and two faulted.
+- **The rate by minute** (median of the lines with 500 draws or more): 5.0 and
+  4.8 while loading, then 10.5, 8.2, 8.0, 8.7 and 8.9 for five minutes, then 3.8
+  and 2.6 in the last two. Those are lower than any minute of run 4 (its lowest
+  was 4.0, and it went back to 8). Beside them in the log:
+  available RAM fell from 7.2 GB to 5.8 and then 4.6 GB, the layer's own
+  committed memory only from 6.0 to 6.4 GB, and the long frames' lines show the
+  lock for the title's memory waited on for 20 s in each of those two minutes
+  (0.6 to 5.7 s in the five before) and the submitting thread's share of those
+  frames down from about four fifths to two fifths. The log does not say why,
+  and the run ended at ten minutes, so it is not known whether it would have
+  gone on falling.
+- **The long frames were not pipelines.** 30 of the layer's lines were over
+  200 ms (run 4, by the same arguments: 26), 6 over 500 ms (run 4: 4), one over
+  a second (1.6 s; runs 2 and 4 had none). Of those over 200 ms, 29 had no pipeline
+  being made and 30 had the texture queue's "no room, new textures wait" (101 of
+  its 109 lines said it, run 4: 95). Pipelines being made were at most 2
+  where run 4 had 363, so the warm prefix did what it was kept for, and the
+  frames were slow all the same. 738 per-frame `long frame` lines (a frame of
+  1.5 times its usual or more): 375 over 200 ms, 88 over 500, 15 over a second,
+  the worst 2.9 s. In them the submitting thread worked 124 of their 206 s (the
+  lists' steps 48 s, the heaps' records and sweep 32 s, asking the write watch
+  27 s), the card was waited for 14 s, and "title memory changed" sums to
+  359,344, which is a floor for the run. The worst frame had the thread working
+  0.2 s of its 2.9 s and the lock held 1.6 s: there the time was not the
+  submitting thread's.
+- **Warnings.** The most frequent: 200 of "a texture picked by index changed
+  after its upload" (95 % of them in minutes 4 to 7), 24 of the layer's own
+  reasons for leaving a pipeline to the title, 20 of "a pipeline made from
+  loose parts", 5 of "prelude upload left out".
+
+**The count's result, and what it means.** The line appeared (370 times, from a
+minute in). Its first figure, how often a title's view was unmapped whole so
+that part of it could stay, was **0 in every line**, with 0 pages away for it.
+Its second, faulted writes of the title's threads sent back without asking
+Windows while a change of mapping was under way, rose steadily to **41,497** at
+the end (3 by the first minute, about 4,000 to 6,500 a minute after, fewer in
+the last), and did not follow the slow minutes. The lines on views kept in the
+books alone (`VICTORY_SOFT_VIEWS`, one every 10 s, 59) say that 323,679 views
+were noted with none made on the host in the run and 2 were made, both by a
+fault of code that is not the title's.
+
+It means: in this run the title did not give back part of a view by the way
+the count watches, so the window found in "A hazard in Wine and Proton" was not
+met by that way. That does not show the title never does (what was played is
+not recorded beyond the person's word below). And it means that the title's
+threads do write while the layer is changing a mapping, 41,497 times in ten
+minutes, and are sent back. It does not show that any of them found zero-filled
+memory, since the count says only that they were sent back; and nothing here
+connects the count, or the window, to the card's faults, since no run had one.
+Whether `VICTORY_WINE_RESERVED_SECTIONS=1` would change anything in the frame
+time is not shown either: it was not set.
+
+**What the person at the keyboard saw** (their impression, not a measurement):
+the best of the six runs to look at, "like 90% there", far fewer graphical
+errors than in the earlier runs, and the slowdown "still problematic" for
+playing. Their remark on DLSS is about the setup above: it was off, and its
+files were missing from the run's folder. Whether the picture is better
+because of the build, the warm prefix or the panel is not known, as they
+changed together.
+
+**Not shown:** why the last two minutes were slow, and whether available RAM
+falling is a cause or a result (only the whole PC's figure was sampled, not the
+process's); any comparison with Windows; the Series X profile, DLSS, ray
+tracing, another card or distribution; whether the panel on the other card
+helped or cost anything, since no run of this build had the monitor on the
+NVIDIA card's port; and whether the number of long frames, which was not lower
+than run 4's, has anything to do with the build or the prefix.
