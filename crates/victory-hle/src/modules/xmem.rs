@@ -5358,20 +5358,10 @@ mod tests {
     fn a_read_by_range_waits_only_for_a_remapping_that_meets_it() {
         let _serial = serial();
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-        // The switch is process-wide, and `range_lock` in the layer reads it
-        // for the first time with a load, the environment and a store: a thread
-        // of another test that loaded "not asked yet" before this set stores
-        // "off" over it afterwards, and then every change takes the whole of
-        // title memory and every read apart from it waits. Read it first so
-        // nobody finds it unasked, set it, and set it again after those that
-        // were already on their way have stored.
-        let _ = victory_gpu::title_memory_by_range();
         victory_gpu::set_range_lock(true);
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        victory_gpu::set_range_lock(true);
-        // Changes that asked for the whole of title memory while the switch was
-        // off may still be queued behind another test's read in place: each
-        // passes through here once; let them all go before the count starts.
+        // Changes that already read the switch as off before `set_range_lock(true)` ran
+        // may still be queued behind another test's read in place: each passes through
+        // here once; let them drain before the count starts.
         for _ in 0..8 {
             drop(victory_gpu::title_memory_remapping());
             std::thread::sleep(std::time::Duration::from_millis(5));

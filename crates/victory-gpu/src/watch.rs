@@ -3667,19 +3667,28 @@ pub(crate) mod rangelock;
 /// kept out whatever the switch says; a read takes the one the switch says.
 static RANGES: rangelock::RangeLock = rangelock::RangeLock::new();
 
-/// `VICTORY_RANGE_LOCK=1`: reads of title memory in place hold only their
-/// range ([`RANGES`]); off by default, every read holds [`MAPPING`].
-pub(crate) fn range_lock() -> bool {
+/// First-time initialization of a `RANGE_LOCK`-style slot (`0` unset, `1` off, `2` on) using
+/// `compare_exchange`, so a thread whose first read observed `0` cannot overwrite a concurrent
+/// `set_range_lock` store with the environment's initial value.
+fn init_range_lock(slot: &std::sync::atomic::AtomicU8, env_on: impl FnOnce() -> bool) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    // 0 not asked yet, 1 off, 2 on.
-    match RANGE_LOCK.load(Relaxed) {
+    match slot.load(Relaxed) {
         0 => {
-            let on = std::env::var_os("VICTORY_RANGE_LOCK").is_some_and(|v| v == "1");
-            RANGE_LOCK.store(if on { 2 } else { 1 }, Relaxed);
-            on
+            let want = if env_on() { 2 } else { 1 };
+            let actual = match slot.compare_exchange(0, want, Relaxed, Relaxed) {
+                Ok(_) => want,
+                Err(existing) => existing,
+            };
+            actual == 2
         }
         v => v == 2,
     }
+}
+
+/// `VICTORY_RANGE_LOCK=1`: reads of title memory in place hold only their
+/// range ([`RANGES`]); off by default, every read holds [`MAPPING`].
+pub(crate) fn range_lock() -> bool {
+    init_range_lock(&RANGE_LOCK, || std::env::var_os("VICTORY_RANGE_LOCK").is_some_and(|v| v == "1"))
 }
 
 static RANGE_LOCK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -7421,6 +7430,33 @@ mod ask_holds {
         assert!(super::again_counted(&off, at + 0x1000, 1));
         drop(held);
         assert_eq!(off.figures(), Default::default());
+    }
+
+    /// A first-time `init_range_lock` that observed unset (`0`) and read `false` from the
+    /// environment must not overwrite a concurrent `set_range_lock(true)` (`2`) store.
+    #[test]
+    fn range_lock_first_read_does_not_overwrite_concurrent_set() {
+        use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+        let slot = AtomicU8::new(0);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let got = std::thread::scope(|s| {
+            let slot_ref = &slot;
+            let reader = s.spawn(move || {
+                super::init_range_lock(slot_ref, || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    false
+                })
+            });
+            entered_rx.recv().unwrap();
+            // Simulates `set_range_lock(true)` landing while the first reader is still evaluating.
+            slot.store(2, Relaxed);
+            release_tx.send(()).unwrap();
+            reader.join().unwrap()
+        });
+        assert_eq!(slot.load(Relaxed), 2, "first read overwrote concurrent set_range_lock(true)");
+        assert!(got, "first read returned stale false instead of winning true");
     }
 }
 
