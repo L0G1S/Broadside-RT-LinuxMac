@@ -1221,3 +1221,378 @@ and so the child's log files beside a real log; anything on a graphics card;
 anything on Windows, where the warm's new code answers none by its own check
 (a test of that is written for Windows and was not run there); the warm's
 switch in a real run.
+
+## Wave 5: a hazard in Wine's placeholders, a first runner's run (2026-11-30, night)
+
+The fifth wave of the Linux work. Nothing in it started the title, touched a
+graphics card or ran on Windows, and nothing was pushed. Its aim was to end or
+explain the 31 tests that fail under Wine, so that the Linux job's test step
+could one day be a check that is held to. Each item was made on its own branch
+and checked by itself, then seven of the branches were merged into one
+test tree and the job's step was run again on that. This section is written as
+of that merged tree. The test programs are the Windows build's own,
+cross-compiled and run under Wine 11.22 on the development laptop without a
+display, as in the sections above; where Proton is named, it is Proton
+Experimental 11.0-20261123b. What was shown, and what was not, is said with
+each.
+
+### A hazard in Wine and Proton: a placeholder replaced by a committed view
+
+Where a placeholder is replaced by a view of a section that is committed whole
+(`MapViewOfFile3` with `MEM_REPLACE_PLACEHOLDER`), Wine's ntdll does it in two
+system calls. First `mprotect` gives the placeholder's own anonymous memory the
+view's protection (read-write); then `mmap` puts the file over it. Between the
+two the address is neither a placeholder nor the view: it is private,
+zero-filled memory that can be read and written **without a fault**. A thread
+that touches it reads zeros, and what it writes is thrown away when the file
+arrives. On Windows the address is a placeholder, where every access faults,
+until it is the view: there is no third state. Wine's own questions
+(`VirtualQuery`) never see the state in between, since both calls are made
+under its `virtual_mutex`; another thread's plain access does. This is Wine's
+fault, not a fault of the layer's books and not of the test that found it. It
+is real for the layer under Proton, because the same lines are in Wine 10.0 and
+11.22, in master, and in the trees of Valve's `experimental_11.0` and
+`proton_11.0` (all read in source: `virtual.c`, `map_view`, `set_vprot` and
+`map_file_into_view`; the last two are the same text in 11.22 and Valve's tree,
+diffed).
+
+**Why the layer meets it.** `unmap` in `xmem.rs` (about line 2934) cannot give
+back part of a view. It unmaps the whole view and maps what stays again, and it
+counts on the pages the title never gave up being away for that moment, which
+to a title thread is a fault that the layer's handler waits out (the check is
+`came_back` in `watch.rs`, about 3860). Under Wine the moment ends with the
+open window. The layer makes its sections `SEC_COMMIT` only under Wine
+(`xmem.rs`, about 895); on Windows it makes them `SEC_RESERVE`. With
+`SEC_RESERVE` the view is not committed, its first step gives no access, and
+the window does not open (by the source, and shown below). The test
+`a_title_thread_goes_on_using_the_rest_of_a_view` fails every time and not one
+run in ten because the fault handler makes a title thread's write again once,
+unasked (`again`, `watch.rs` about 1814 and 4417), and under Wine that retry
+lands in the window often.
+
+**What a title would see under Proton**, from the source and the small
+programs and not from a run of a title: a page that it keeps, in a view the
+layer unmaps to give back or exchange another part of, faults for about 20 us
+and is waited out as on Windows. Then, for 1 to 4 us (spans of 0.07 to 0.44 ms
+were seen in a small program on a loaded laptop), the whole rest of the view
+reads as zeros and takes writes that vanish. Then it shows the section again,
+with what was written before the unmap and nothing written in the window. No
+error and no line. A thread gets into the window by a write that faulted and
+was sent back unasked, by an access that simply falls there (one for every six
+or seven that fall into the fault, in a small program), or by coming back from
+the handler's wait just as the next change's window is open. The layer's own
+reads under the mapping lock (`title_memory_reading`, the default for
+refreshes) are kept out for the whole change. Its copies that go without the
+lock and count on a fault are not: `host.rs` (about 14733 and 14961),
+`land.rs`, `shadow.rs` and `texture.rs` (about 2712) can copy zeros in, or
+write nowhere, where the range is one being mapped again. Whether the
+kernel-call forms among them are safe under Wine was not looked at.
+
+**How it was shown**, in order:
+
+- *A small program of our own bytes, without the layer* (a C program of 79
+  lines, plain Windows calls, outside the repository). It unmaps a view to a
+  placeholder and maps it again 20,000 times while a second thread reads a
+  constant in it; a vectored handler makes a faulted read again, so every read
+  that returns must be the constant. Under Wine 11.22, three runs: 10.9, 11.3
+  and 12.9 million reads of 238 to 269 million were not the constant, and every
+  one of them was zero. A longer program, with a thread that counts and writes:
+  in 3 runs of 20,000 rounds a zero was read in 5,999 to 7,053 spans, the
+  counter read zero 2,687 to 3,062 times and lost 1,233 to 1,373 writes; with
+  the section reserved and a commit after each map, none in 3 x 20,000. A
+  handler that asks `VirtualQuery` before it retries cuts it to 1 or 2 spans
+  and 0 or 1 lost writes in 20,000 rounds, and not to nothing.
+- *A shim under Wine's unix side as a causal control* (`LD_PRELOAD`, a
+  measuring tool and not for a run of the title). It sees the three calls of a
+  replacement and times them. In the test, six runs: the address is away for
+  20 to 24 us on average (8 to 64), then open, from the `mprotect` called to
+  the `mmap` returned, for 2.1 to 2.7 us on average (1 to 4 mostly). The same
+  shim leaving out that one `mprotect` and nothing else: the unchanged test
+  passes 100 of 100 (about 1,200 replacements a run, none made late) and the
+  small programs have no wrong read and no lost write. With the shim only
+  logging, the test fails 6 of 6.
+- *The test under Proton Experimental*, this one test by its exact name, 12
+  starts: failed 6 of 6, the same assertion, 90 to 264 writes back; passed 6 of
+  6 with `VICTORY_FAULT_ASK=1` set in the command line (no unasked retry). There
+  was no line of the card in the kernel's log after it.
+- *The runner's copy* (Wine 10.0): the test failed 3 of 3 as it is and passed 3
+  of 3 with the switch; the longer small program failed 3 of 3 and, with the
+  section reserved, passed 3 of 3.
+- *The main session's own run of the small program*, in a prefix of its own,
+  twice: 14.3 and 13.7 million of about 300 million reads not the constant, all
+  zero. The longer program with writes failed (writes lost); the same with
+  `SEC_RESERVE` was ok (61.9 million writes, none lost, a zero never read). The
+  program was read: a read that faults is made again, so every read that
+  returns must be the constant.
+
+**The window measured.** 2.1 to 2.7 us open after 20 to 24 us away, in the test
+under Wine 11.22 on the laptop, which was building other things at the time
+(load 4 to 10). The copy's Wine 10.0 fails the test and the small program the
+same way; its window was not timed.
+
+**What is not shown.** No connection to the graphics card's faults is shown,
+and none is claimed. The counts that exist in the four runs' logs are an
+access of a title thread that waited for a change of mapping (in none of the
+four runs) and a read in place retried after a change (12, 0, 0, 0), against
+385,566 to 549,128 changes of mapping in a run (from the long-frame lines,
+summed, which cover long frames only). They are zero in the two runs that
+faulted, so they give no support to a connection. They cannot rule one out
+either: a meeting with the window leaves no count, and nothing says how many
+changes cut a view. One silent meeting for every six or seven faults, the small
+program's rate, applied to the 12 retried reads of the first run would be about
+two meetings there and none in the other three; that is computed and not
+seen. Also not shown: anything on Windows (that the test passes there is
+upstream's CI, not seen here); anything
+under Proton but that one test (the small programs and the shim were not run
+there); vanilla Wine (11.22 here is Staging) and master (read only); the
+`SEC_RESERVE` form in the layer; why two of the first ten runs with
+`VICTORY_FAULT_ASK=1` took 1.6 and 2.5 s; and how the 22 failures of 200 with
+the switch got in (reasoned, not traced in the kernel: it is not a cure).
+
+**What could be done, none of it done.** Each needs the user's word.
+
+1. A report for Wine's people with the small program. The direction, tried
+   from outside by the shim on 132,000 replacements in the test and 140,000 in
+   the small programs: for a file mapping, set the page protections in Wine's
+   table without the `mprotect` and let the `mmap` give the access. Two web
+   searches found Wine bugs on the same call about commit charge and about
+   alignment and nothing on this; Bugzilla was not searched by hand.
+2. In the layer, behind a switch that is off: sections under Wine as on
+   Windows (reserved, each view committed). The window is gone in the small
+   program on 10.0 and 11.22, and by the source in Valve's tree. Not tried in
+   the layer or under Proton. Its cost is to be measured first, since Wine asks
+   its server at every commit and every `VirtualQuery` of such a view. Also no
+   unasked retry of a write while a change of mapping is under way, which ends
+   the every-time case of the test on any host and not the window.
+3. Two counts in the layer to see meetings in a run: views cut (`unmap` where
+   parts stay, beside its call of `title_memory_splitting`) and write faults
+   sent back unasked while a change is under way. Today one can tell only by the
+   neighbours above.
+
+The test stays as it is, on the list of known failures, with this cause: it is
+the one check that shows the hazard and it will pass when the window is gone. It
+was given no early return. `VICTORY_FAULT_ASK=1` and the shim are not cures.
+
+### A finding about the layer: two network calls the host lacks
+
+`WSAConnectByList` and `GetAddrInfoExA` are in no `ws2_32.dll` of Wine or
+Proton. The layer exports both (`net.rs`, about 882 and 891) and binds the
+host's function through the macro `host!` (`files.rs`, lines 27 to 38), which
+panics where the host lacks the function, inside a function that cannot unwind:
+the process aborts. A probe in a test printed the panic for `WSAConnectByList`
+(the host lacks that function, exit code 9); `GetAddrInfoExA` is read from the
+code and was not run. Both are reached only with a loopback or null list, or a
+name that is `localhost`, a literal or null; anything else the layer refuses
+first, honestly. **The sweep:** of the 100 host functions bound through that
+macro, in 8 libraries, a Proton prefix's own files lack exactly these two. That
+sweep is by the names in the files and not by a run. Not known: whether the
+title calls either. **It is not changed**: the project's rule asks for an
+honest failure and a log line there, which is a change to the layer and waits
+for the user, with or without a switch.
+
+Understood besides, while the five network tests were looked at: the -9 after
+`WSAConnectByNameW` is glibc's `EAI_ADDRFAMILY` handed through by Wine (an IPv4
+literal looked up for an IPv6 socket; on an IPv4 socket it connects); and
+`CreateWindowExW` returns null because Wine has no display driver here (last
+error 0 on 11.22, 1400 on 10.0), not because of a window station or anything of
+ours. Lesser, also not changed: `WerRegisterFile`'s "not implemented" is passed
+on honestly with no log line, and where the host makes no window the title
+reads a stale last error (203 was seen), not the host's.
+
+### The Linux job's first real run, and where the container copy differs
+
+Run 46590004754 of the job, on `main` after the fourth wave, is the first run of
+that wave's changes on a real runner, and it holds what the copy could only
+suggest. The job is green; the artifact step works; `victory-hle`'s program
+reaches its result line (463 passed, 8 failed) where before it ended without
+one; the media test passes with the two gstreamer packages; the XMA2 test
+skips. The runner's own list of failing tests is 31 names. The artifact was
+read only. The container copy differs from the runner in two names, and the
+laptop differs from the runner in two:
+
+- The font test fails on the runner and passes in the copy. In the copy the
+  only font has the signs the test asks for (see the font below).
+- `cache_paths` fails in the copy alone. It was not looked into.
+- `clzero` fails on the runner alone; it skips in the copy and passes on the
+  laptop (see below).
+- The XMA2 voice test fails on the laptop alone; it skips on the runner.
+
+So the copy is a close picture of the runner and not the same: it differs in
+two names of 31, and it has one font and no UTF-8 locale. A result in the copy
+is a reason to expect the runner's, not a substitute.
+
+### Tests: what the wave did to the 31
+
+Every change below is in a test; none is in the layer's code. The rule they
+follow: **a test that cannot run says so and returns.** It prints one line that
+begins exactly `skipping: ` and then what is missing, once, and keeps every
+assertion for where it can run. It decides by what is missing (the device, the
+tool, the call's answer) and asks whether it is Wine only where the test is
+about a fact of Windows itself. **A skip proves nothing**: a skipped test passes
+and checked nothing, or less than it is for. On Windows the same tests fail as
+before where the review kept that, which is said below for each.
+
+- *A device (four tests in `victory-gpu`).* Three now print `skipping: no D3D12
+  device` and pass; the program went from 1,709 passed and 14 failed to 1,712
+  and 11. The fourth (`raw_view_clamp_bounds_srv_and_uav_on_hardware_and_warp`)
+  still fails at its shader compile until DXC is beside the program (below):
+  with it, that test compiles, prints the line and passes. The review took out
+  a `return` at the end of the ambient test, which clippy calls needless.
+- *A tool (five tests: `victory-loader`'s `load_probe`, the policy and
+  PowerShell tests of `xtask`, a menu test of `victory-gpu`).* Each asks its
+  tool first and skips by the answer: `git --version` must say "git version";
+  PowerShell must answer a question of its own; the cargo baked into
+  `load_probe` must start and name a Windows host. All five skip here and in the
+  copy; the menu test takes a moment where it took 30 s. With stand-in tools
+  that answer, no test skips and every assertion runs; a stray file fails the
+  policy test; a PowerShell that answers the probe and parses wrongly fails the
+  checker test. A sixth test, `ps1_checker_accepts_distinct_hash_keys`, passed
+  on the stub without checking anything and now skips too. The review made the
+  probe take any count from the parser as an answer, so that three tests do not
+  skip in silence on a Windows that counts otherwise. Not run: a real `git.exe`,
+  a real PowerShell, and `load_probe`'s own run, which needs a cargo of Windows
+  (it would need its fixture built ahead for the Windows target and handed to
+  the test).
+- *A fact of Windows (five tests, in four files).*
+  `windows_is_not_wine` is now `on_wine_agrees_with_the_systems_own_ntdll`:
+  `on_wine()` must equal whether System32's `ntdll.dll` carries Wine's mark in
+  its first bytes, a sign that does not ask `wine_get_version`. It runs on both
+  hosts. The mark is in `ntdll.dll` of a plain Wine prefix and of two Proton
+  prefixes (looked at), so it should hold under Proton. The d3d12 version test
+  skips one assertion where System32's `d3d12.dll` is Wine's own (it has no
+  resource section: looked at) and runs the rest; **under Proton that file is
+  not Wine's**, so the assertion runs there against Proton's file, which nobody
+  has run. The link-limit test skips where one more link succeeds, asked of the
+  volume itself; any other error fails. Neither Wine here has a volume with the
+  limit, so its later assertions have never run in this environment. `clzero`
+  skips where its two pages are within reach (the copy); it runs and passes on
+  the laptop. A hint address for the second page would make it run on the runner
+  too. The XMA2 test is under the lesser findings below. `victory`'s program is
+  now 158 passed and 0 failed here, `victory-loader`'s 79 and 0.
+- *A call the host lacks (five tests in `victory-hle`: `files.rs`, `net.rs`,
+  `lifecycle.rs`).* Each asks the host first and skips by its answer; all five
+  skip here and in the copy; the program is 468 passed and 3 failed in the
+  tree of that item alone. With each skip turned back, all five fail as before.
+  The review: the check that every override names a real export passes a
+  missing name over under Wine only; on Windows a missing name is a mistake in
+  ours and fails as before. Not run: a host that has the calls (a display,
+  Windows).
+- *The font and the junction (two tests: `prompts/font.rs` in `victory-game`
+  and `pinned_mod`).* Neither Wine has "Segoe UI" or "Segoe UI Symbol"; the face
+  given instead lacks the signs of Enter and Backspace on the laptop (Liberation
+  Sans as "Arial") and has them in the copy (DejaVu Sans, its only font), which
+  is why the copy passed. The test now checks every character the host has and
+  names the ones it lacks; two glyphs are skipped here and the test passes. On
+  Windows a missing glyph still fails (the review). **Under Proton** (from its
+  files and registry; nothing run): "Segoe UI" is mapped to Times New Roman and
+  none of Proton's fonts has those two signs; the layer then keeps the title's
+  own pad picture for those two icons (`prompts.rs`, about 377 to 410, and a
+  test covers that path). A player would see key caps in a serif face and pad
+  pictures for two of them: no blank, no box, no crash. A font carried by the
+  layer would make it right, which is a choice for a later phase. The junction:
+  the brief and an earlier note were wrong. The loaded module has a path under
+  Wine and the layer resolves a junction correctly (Wine 11.22 makes one; the
+  load went through it to the real folder). The test failed for two reasons of
+  its own. Wine answers a second load of an identical copy, or of a file that
+  got a deleted file's index, with the earlier module, so each test now loads a
+  different library from a folder that stays. And the test trimmed `\?\` where
+  `canonicalize` gives `\\?\`: **a fault in the test that should fail on
+  Windows too**, and has never been seen there since the Windows job's tests do
+  not run. `pinned_mod` passed 4 of 4 three times and with one thread. In the
+  copy `mklink /J` fails (Wine 10.0) and the test skips by that. For a player
+  under Proton a pinned file behind a junction should be found; not run there.
+
+**Lesser findings.** *The XMA2 call is unsafe under both Wines.* Wine 10.0
+faults inside the host's `CreateSourceVoice` with the format; Wine 11.22 takes
+it and then faults in a thread of its own while the program ends (also with the
+voice destroyed at once), which is the hang seen before under `--nocapture`.
+The test now asks the host only where the host is Windows'; ours is still made,
+fed and destroyed under Wine. A report for Wine's people is possible and was
+not drafted. The layer never hands the host that format in a run, because it
+decodes it first, so a run does not meet it. *Two key signs under Proton* are
+the font finding above. *The junction test's `\?\`* is above.
+
+### The Linux job: DXC, a count of skips, the locale
+
+All in the Linux job of `.github/workflows/ci.yml`. **No runner has run these
+changes.**
+
+- A cache step and an information step put DXC's two files beside the test
+  programs, fetched by `scripts/get-dxc.sh`, hash-checked, and kept in the
+  cache under the script's own hash.
+- The run step sets `VICTORY_DXC_HLSL_2018=1` (`hlsl.rs` then passes `-HV 2018`
+  to DXC).
+- The step starts each program with `--show-output`, the harness's flag that
+  prints what passing tests printed, and counts per program the passing tests
+  that printed a skip line, read from the output's `successes:` part only (a
+  failing test's skip lines are not skips). The counts go into `results.txt`, a
+  new `skipped.txt` and the summary. It also prints the runner's `locale`.
+  A stale comment that named a count names none now.
+- What the agent showed in the copy: of the nine tests that need DXC, 0 pass
+  without the two files, 6 with them and 9 with the switch too; the whole
+  `victory-gpu` program went from 14 failed to 5, exactly those nine. Its
+  controls: with the flag out every count is 0; with the section check out, a
+  failing test's line is counted.
+- The main session ran the changed step for real on the laptop, with Wine and
+  all 19 programs of `main`'s tree: the locale line (the laptop's is en_US.utf8,
+  where the copy has no UTF-8 locale), 18 programs with their result line and
+  count (`victory-gpu` 6, `victory-shader` 98, the others 0), and with the
+  switch set for every program no result differs from the tree's known ones.
+  **The count's first finding: 98 of `victory-shader`'s 617 passing tests skip
+  for lack of a device**: about one in six (computed) is counted as a pass and
+  ran nothing on a card. (In the merged tree below the count is 95; the
+  difference was not looked into.) In that run
+  `victory-hle`'s program did not end and was stopped by the step's 15 minutes:
+  the XMA2 call's hang on a PC with a sound device, which the test change above
+  ends.
+
+### The merged tree's check
+
+Seven branches of the wave were merged into one local test tree (B5, C5, D5,
+E5, Q5, A5 and the README; no file in common, no conflict). 19 test programs
+build, including the review's four edits that had not been built before. The
+Linux job's own run step, run on the laptop with Wine and DXC beside the
+programs: 17 of 19 programs pass whole and **2 tests fail where 31 did**:
+
+- `a_title_thread_goes_on_using_the_rest_of_a_view`, which stays failing with
+  the cause above.
+- `a_read_by_range_waits_only_for_a_remapping_that_meets_it`, the other `xmem`
+  test.
+
+`victory-gpu` is 1,723 passed and none failed; `victory-hle` now ends with the
+flag (469 passed, 2 failed, no hang). **119 passing tests say they skipped**:
+`victory-shader` 95, `victory-gpu` 11, `victory-hle` 6, `xtask` 4, and
+`victory`, `victory-game` and `load_probe` 1 each. The launcher's Python suite
+ran 232 tests, all passing; the asset policy passed (508 files); clippy has 104
+findings as on `main`, the same list. The 119 are counted as passes and
+checked less than the tests are for. It is a run on the laptop without a
+display, not on a runner.
+
+### The README
+
+Upstream's README is now `docs/README-broadside-rt.md`, its text unchanged
+except for 26 link targets (the agent's check: the old file, put under `docs/`
+unchanged, has 26 broken links; the moved one has none) and a note at its head
+saying what it is. The fork has its own `README.md` in the root: what the fork
+is, where Linux stands with the two PCs' runs, how to try it, the pull
+requests by phase, what is next, Windows by pointer, building, credits and the
+licence. Three links elsewhere follow the move and so do two figures in the
+plan and one pointer in the memory audit. Upstream's launch scripts and one doc
+comment in `run.rs` still say "README" for text now one link further; they are
+upstream's files and are left. The move means later edits of upstream to its
+README meet the moved file at a merge.
+
+### Not run
+
+- Anything on Windows: the tests' behaviour there, the d3d12 and link-limit
+  assertions, a real `git.exe` and PowerShell.
+- Anything on a graphics card, and anything with the title. No line of the
+  card was in the kernel's log from these runs.
+- The workflow's changes of this wave on any runner (the DXC steps, the skip
+  counts, the locale line). The previous wave's changes were run, once, in run
+  46590004754.
+- The layer changes the findings suggest: nothing in this section changes the
+  layer's code. The sections under Wine as on Windows, the counts of meetings
+  and the honest failure of the two network calls are not made.
+- The small programs and the shim under Proton; the hazard in a run of the
+  title.
