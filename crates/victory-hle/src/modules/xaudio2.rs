@@ -600,6 +600,15 @@ mod tests {
     /// buffer for it and destroys it. Skipped without an audio device.
     #[test]
     fn xma2_voices_play_through_the_host() {
+        // The host's mastering voice below succeeds without a sound device (it opens
+        // the device later), so its result does not tell. Wine 10.0 with no card (a
+        // CI runner, and a container made like one) then faults inside its own
+        // `CreateSourceVoice` when it is handed an XMA2 format: a read of 0xdc in
+        // xaudio2_9, found by running this test there. Ask Windows first.
+        if crate::modules::audio::output::has_playback_device() == Some(false) {
+            eprintln!("skipping: Windows has no playback device");
+            return;
+        }
         let mut engine = std::ptr::null_mut();
         assert_eq!(XAudio2Create(&mut engine, 0x0400, 1), S_OK);
         type CreateMastering = extern "system" fn(Ptr, *mut Ptr, u32, u32, u32, *const u16, Ptr, u32) -> HRESULT;
