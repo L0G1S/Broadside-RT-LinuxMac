@@ -6,7 +6,7 @@
 >
 > **No titles, anywhere.** No file, commit message, issue or pull request in this project may name a copyrighted
 > title, its publisher, its characters or its places. Contributions that do are not accepted. See
-> [AGENTS.md](AGENTS.md) and [docs/asset-policy.md](docs/asset-policy.md).
+> [AGENTS.md](../AGENTS.md) and [docs/asset-policy.md](asset-policy.md).
 
 The best performing NVIDIA native Xbox Series builds with ray-tracing, ray-reconstruction, 32:9 ultrawide, Nvidia
 Reflex, HDR10, DLSS, frame generation up to 6x, a one-click launcher, and real crash reports.
@@ -44,7 +44,7 @@ The **native** modes put the RT cores to work:
 
 What it is not yet: much faster. Tracing costs the card about what the emulated walk costs (24 to 27 fps native
 against 22 emulated in our runs). This release gets the rays onto the hardware. Making that pay is the next work.
-Details: [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md).
+Details: [docs/fork-ray-tracing.md](fork-ray-tracing.md).
 
 ## Frame rates (test 14)
 
@@ -148,7 +148,7 @@ with the game's own ray tracing, emulated; the RTX cores' modes are NVIDIA only 
 F1 has three HDR rows, each applied at the next start: **HDR10 OUTPUT** (on or off), **HDR PAPER WHITE (NITS)**, and
 **HDR PICTURE** (the game renders HDR itself, or its SDR picture is placed at paper white). While one is picked, the
 lines under the list say what the output is now and why. HDR10+ is HDR10 with per-scene metadata the game does not
-make, so HDR10 is what is sent. How HDR works here, its switches and log lines: [docs/hdr.md](docs/hdr.md).
+make, so HDR10 is what is sent. How HDR works here, its switches and log lines: [docs/hdr.md](hdr.md).
 
 ### Shaders ahead of the first launch, `PRECOMPILE.cmd`
 
@@ -243,8 +243,8 @@ against the old path, and `PLAY.cmd` turns on the set that measured fastest.
    NVIDIA Streamline adds DLSS Super Resolution, Frame Generation (2x-6x) and Reflex there, before the present.
    Since test 8 the present also waits for the send thread, so the frame's last copy always reaches the card first.
 
-The numbers behind each choice are in [docs/findings.md](docs/findings.md). How the parts fit together is in
-[docs/architecture.md](docs/architecture.md).
+The numbers behind each choice are in [docs/findings.md](findings.md). How the parts fit together is in
+[docs/architecture.md](architecture.md).
 
 ## Building it
 
@@ -281,7 +281,7 @@ Everything below is the upstream README.
 > Also say which GPU, Windows version (10 or 11) and release you used.
 >
 > Many errors already have an answer in
-> [docs/troubleshooting.md](docs/troubleshooting.md): look there first.
+> [docs/troubleshooting.md](troubleshooting.md): look there first.
 
 ## Frame generation: what your card supports
 
@@ -404,7 +404,7 @@ optional custom mouse-and-keyboard profile continues to use gamepad prompts.
   [DLSS Enabler](https://www.nexusmods.com/site/mods/757) (not ours either;
   tried on an RTX 2080 with the script launcher): frame generation from 2x to
   6x by Streamline's count. It takes four steps of set-up and has known faults,
-  in [docs/dlss.md](docs/dlss.md#rtx-20-and-30-cards-dlss-enabler-a-mod-not-ours).
+  in [docs/dlss.md](dlss.md#rtx-20-and-30-cards-dlss-enabler-a-mod-not-ours).
 
 **Choosing a GPU on a PC with more than one**
 
@@ -604,7 +604,7 @@ tuned for **NVIDIA RTX** cards.
 > **This repository contains no game files, code or assets.** You need your
 > own legally obtained copy of the title. It is not affiliated with or endorsed
 > by the title's developer or publisher, nor by NVIDIA. See
-> [docs/asset-policy.md](docs/asset-policy.md).
+> [docs/asset-policy.md](asset-policy.md).
 
 ## Built from many projects, and from running every one of them
 
@@ -741,8 +741,8 @@ On 2026-11-26 this fork moved onto
 twice the frame rate of what this fork had, at a higher resolution, so its
 tree is now this one's, with its history kept, and this fork's own additions
 are on top. What foxhound is and how it got there is in its own README, kept as
-[docs/README-foxhound.md](docs/README-foxhound.md); its measurements are in
-[docs/findings.md](docs/findings.md).
+[docs/README-foxhound.md](README-foxhound.md); its measurements are in
+[docs/findings.md](findings.md).
 
 What foxhound brings:
 
@@ -863,31 +863,31 @@ borderless full screen; exclusive full screen isn't used.
 that checks the PC first (commit room, a game process left behind, fast and slow
 cores, the card's memory) and picks the settings for it. Its `-Summary` turns a
 run's log into frame rate, stalls and memory numbers, so settings can be compared.
-See [docs/rig-launcher.md](docs/rig-launcher.md).
+See [docs/rig-launcher.md](rig-launcher.md).
 
 If the menu works but loading a scene closes the game, see the
-[Windows memory troubleshooting guide](docs/windows-memory.md). It shows how
+[Windows memory troubleshooting guide](windows-memory.md). It shows how
 to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
 
 ## How it works, and the findings
 
-- [docs/README-foxhound.md](docs/README-foxhound.md): foxhound's own README
+- [docs/README-foxhound.md](README-foxhound.md): foxhound's own README
   (set-up by hand, warming up, its switches).
-- [docs/troubleshooting.md](docs/troubleshooting.md): common errors and what
+- [docs/troubleshooting.md](troubleshooting.md): common errors and what
   to do about them.
-- [docs/architecture.md](docs/architecture.md): the layer's parts.
-- [docs/findings.md](docs/findings.md): measurements behind the choices.
-- [docs/dlss.md](docs/dlss.md): DLSS and Frame Generation.
-- [docs/hdr.md](docs/hdr.md): HDR10 output, what the title is told, and what DLSS and frame generation see.
-- [docs/linux-proton.md](docs/linux-proton.md): building on Linux and first
+- [docs/architecture.md](architecture.md): the layer's parts.
+- [docs/findings.md](findings.md): measurements behind the choices.
+- [docs/dlss.md](dlss.md): DLSS and Frame Generation.
+- [docs/hdr.md](hdr.md): HDR10 output, what the title is told, and what DLSS and frame generation see.
+- [docs/linux-proton.md](linux-proton.md): building on Linux and first
   runs under Proton (experimental).
-- [docs/linux-macos-plan.md](docs/linux-macos-plan.md): the plan for Linux
+- [docs/linux-macos-plan.md](linux-macos-plan.md): the plan for Linux
   and then macOS, phase by phase, and how each step is checked.
-- [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md): the title's ray tracing
+- [docs/fork-ray-tracing.md](fork-ray-tracing.md): the title's ray tracing
   and the light estimate.
-- [docs/asset-policy.md](docs/asset-policy.md): what may and may not be in this
+- [docs/asset-policy.md](asset-policy.md): what may and may not be in this
   repository.
-- [docs/crash-addresses.md](docs/crash-addresses.md): the stops seen most often,
+- [docs/crash-addresses.md](crash-addresses.md): the stops seen most often,
   by their address in `crashes.log`, with what is known of each.
 
 ## Credits
@@ -918,5 +918,5 @@ A tree of other people's work with a little on top; the history is kept.
 
 ## License
 
-GPL-3.0-or-later, as VIctory and foxhound. See [LICENSE](LICENSE); the one file
-that is not covered is named in [docs/asset-policy.md](docs/asset-policy.md).
+GPL-3.0-or-later, as VIctory and foxhound. See [LICENSE](../LICENSE); the one file
+that is not covered is named in [docs/asset-policy.md](asset-policy.md).
