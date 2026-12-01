@@ -233,7 +233,12 @@ total at once:
    and needs nothing, so the switch does nothing there. The parent's log
    says where the files are in one line, and the first time the files of
    logs that `play` has pruned since are removed. The way a line takes to
-   a log is not changed. Tested with stand-in processes under Wine (every
+   a log is not changed. For a first-start automatic preload (`play::preload`),
+   which otherwise removes `VICTORY_LOG_FILE` so the title keeps its own
+   log, the same switch under Wine gives `victory preload` a sibling log
+   `preload-<the play log's name>` (and prunes orphaned preload and child
+   logs whose play log is gone) so the preload and its warm children keep
+   their logs on disk. Tested with stand-in processes under Wine (every
    line whole, and lines lost when the children share one file); not
    yet run in a real warm.
 
