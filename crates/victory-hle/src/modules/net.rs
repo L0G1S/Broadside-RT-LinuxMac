@@ -1391,10 +1391,13 @@ mod tests {
                 lacks.push(format!("{dll} lacks {}", e.name));
             }
         }
-        // A host may lack a function the HLE supplies (Wine's ws2_32 has no
-        // `WSAConnectByList`): then there is nothing to name, and the
-        // check is the last one of this test, so everything above has run.
+        // Wine's host may lack a function the HLE supplies (its ws2_32 has no
+        // `WSAConnectByList`): then there is nothing to name, and the check is
+        // the last one of this test, so everything above has run. On Windows
+        // every name must be there, which is what the check is for: a name the
+        // host does not have is a mistake in ours.
         if !lacks.is_empty() {
+            assert!(victory_loader::on_wine(), "{}", lacks.join(", "));
             eprintln!("skipping: {}", lacks.join(", "));
         }
     }
