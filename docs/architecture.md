@@ -85,6 +85,48 @@ for 1:1 mouse camera injection and vehicle auto-center bypass, coordinated with
 `victory census` shows this classification without running anything (it
 does not map title DLLs; `victory run` without `--execute` does).
 
+## Physical pages
+
+The title's physical pages (`XMemAllocatePhysicalPages`) are 64 KiB
+slices of a pagefile section, and a mapping of them is a view of
+consecutive slices in place of a host placeholder
+(`victory-hle::modules::xmem`). On Windows the section is made reserved
+and its pages are committed when first mapped. Under Wine it is made
+committed: a committed pagefile section costs nothing there until its
+pages are touched, and Wine answers questions about its views in the
+process.
+
+`VICTORY_WINE_RESERVED_SECTIONS=1` (off by default; only under Wine)
+makes Wine's sections reserved as well, and commits each of them whole,
+once, when it is made. Why: when a placeholder is replaced by a view of
+a committed section, Wine gives the placeholder's own memory the view's
+protection before it maps the file over it (read in Wine 10.0, 11.22 and
+Proton's 11.0), so that for a few microseconds the address is
+zero-filled memory that reads and writes without a fault. The layer
+takes a whole view away to give back a part of it, and a title thread
+that uses the rest just then reads zeros or loses what it writes. The
+view of a reserved section gets no access in that first step. The test
+of that case, a thread counting in a page while its neighbours are
+mapped again, failed 50 of 50 runs under Wine 11.22 without the switch
+and passed 250 of 250 with it; under Proton Experimental 11.0 it failed
+6 of 6 without and passed 30 of 30 with it.
+
+What it costs is why it is not the default: Wine asks its server about a
+view of a reserved section at every `VirtualQuery`, `VirtualProtect` and
+working-set question, and the server walks its list of the process's
+views for it. Through the layer's own calls under Wine 11.22, a view for
+each page, middle values: 4 to 8 us a question with 2,000 views, 4 to 5
+with 10,000 and 16 to 19 with 30,000, against 0.3 to 1.9 us; a program
+of our own outside the layer had 31 to 35 us with 30,000. Mapping, a
+page's first touch and the allocation cost the same either way, since no
+view is committed by a call of its own. What that does to a frame of the
+title has not been run.
+
+Not served: sections backed by sparse files (`physical_pages_dir`),
+which take neither flag and keep the moment; and a host whose server
+does not keep a reserved section's commits for its other views (Wine
+10.0: asked once, said in the log, and its sections stay committed).
+
 ## Shaders
 
 `victory_shader::ir::build` turns a native program into SSA, one

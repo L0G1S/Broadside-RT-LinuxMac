@@ -845,6 +845,147 @@ fn trace_sections() -> bool {
     *ON
 }
 
+/// Whether Wine's pagefile sections are made as Windows' are, reserved
+/// (`VICTORY_WINE_RESERVED_SECTIONS=1`; off unless exactly `1`, read once;
+/// on Windows it does nothing, and with it unset nothing differs under Wine
+/// either). Such a section is then committed whole, once, at its making
+/// ([`commit_whole`]).
+///
+/// Why: when a placeholder is replaced by a view of a section that is
+/// committed, Wine first gives the placeholder's own memory the view's
+/// protection and only then maps the file over it (its `map_view`, then
+/// `map_file_into_view`; read in Wine 10.0, 11.22 and Proton's 11.0). For
+/// that moment the address is zero-filled memory that reads and writes
+/// without a fault, and [`unmap`] takes a whole view away to give back a
+/// part of it: a title thread using the rest reads zeros or loses what it
+/// writes. The view of a reserved section gets no access in that first step.
+/// `a_title_thread_goes_on_using_the_rest_of_a_view` under Wine 11.22: failed
+/// 50 of 50 without the switch and passed 250 of 250 with it; under Proton
+/// Experimental 11.0, 6 of 6 and 30 of 30 (item S8's runs, no title).
+///
+/// What it costs, and why it is not the default: Wine answers a question
+/// about a view of a committed section in the process, and asks its server
+/// about a view of a reserved one, at each `VirtualQuery`, `VirtualProtect`
+/// and working-set question, and the server walks the list of the process's
+/// views for it. Middle values with a view for each page, Wine 11.22,
+/// through this module's calls (S8's measure): 4 to 8 us a question with
+/// 2,000 views, 16 to 19 with 30,000, against 0.3 to 1.9 us; a program
+/// outside the layer had 31 to 35 with 30,000. A mapping call, a page's
+/// first touch and the allocation cost the same either way. A commit of each
+/// view, as on Windows, would be a request more of that kind at every
+/// mapping, which is why the commit is made once, of the whole: a section's
+/// pages cost nothing under Wine until they are touched. What it does to a
+/// frame of the title has not been run.
+///
+/// Sections backed by a file ([`use_page_files`]) take neither flag and stay
+/// as they are, the moment included; so does every section on a host that
+/// does not keep a section's commits ([`commits_carry`]).
+fn wine_reserved_sections() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("VICTORY_WINE_RESERVED_SECTIONS").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// Whether what is committed of a reserved section through one view is
+/// committed at every other view of it, as on Windows: asked of the host
+/// once, with a section of two pages committed whole through a view that
+/// goes, then seen through another.
+///
+/// Wine 10.0's server refuses a commit that ends where its view ends (its
+/// `add_committed_range`: `end >= view->size`, which 11.22 and Proton's 11.0
+/// have as `>`) and the caller is not told, so there a view is only
+/// committed by a call of its own: its other views stay "reserved", their
+/// protection cannot be changed and `WriteProcessMemory` into them fails
+/// (S8's run in a copy of the CI runner). [`commit_whole`] and the page bits
+/// of [`Section::commit_shown`] both count on the answer being yes.
+fn commits_carry() -> bool {
+    static CARRY: LazyLock<bool> = LazyLock::new(|| {
+        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile, VirtualQuery};
+        let size = 2 * PAGE;
+        // SAFETY: an unnamed pagefile section of our own.
+        let handle = unsafe {
+            CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE | SEC_RESERVE, 0, size as u32, std::ptr::null())
+        };
+        if handle.is_null() {
+            return false;
+        }
+        let whole = commit_whole(handle, size);
+        // SAFETY: a view of our section, asked about and unmapped again here.
+        let carried = unsafe {
+            let view = MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, size);
+            let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            let asked = !view.Value.is_null() && VirtualQuery(view.Value, &mut info, size_of_val(&info)) != 0;
+            if !view.Value.is_null() {
+                UnmapViewOfFile(view);
+            }
+            asked && info.State == MEM_COMMIT && info.RegionSize >= size
+        };
+        // SAFETY: our handle; its views are gone.
+        unsafe { CloseHandle(handle) };
+        whole.is_ok() && carried
+    });
+    *CARRY
+}
+
+/// Whether the next pagefile section is made reserved under Wine: asked for
+/// ([`wine_reserved_sections`]) and served by this host ([`commits_carry`]);
+/// said once in the log either way. Never on Windows.
+fn wine_reserved() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        if !on_wine() || !wine_reserved_sections() {
+            return false;
+        }
+        let served = commits_carry();
+        if served {
+            tracing::info!("physical pages' sections are made reserved and committed whole (VICTORY_WINE_RESERVED_SECTIONS=1)");
+        } else {
+            tracing::warn!(
+                "VICTORY_WINE_RESERVED_SECTIONS=1 is not served: this host does not keep a reserved section's commits for its other views; sections are made committed, as before"
+            );
+        }
+        served
+    });
+    *ON
+}
+
+/// The flags a section for physical pages is made with: none for a file's
+/// (a real file mapping takes neither), `SEC_COMMIT` under Wine (a committed
+/// pagefile section is a sparse file there, free until touched) unless
+/// `wine_reserved` ([`wine_reserved`]), else `SEC_RESERVE` (on Windows the
+/// title's 6.1 GiB at once is more than a busy host commits).
+fn section_flags(file_backed: bool, wine: bool, wine_reserved: bool) -> u32 {
+    if file_backed {
+        0
+    } else if wine && !wine_reserved {
+        SEC_COMMIT
+    } else {
+        SEC_RESERVE
+    }
+}
+
+/// Commits all `size` bytes of a reserved section, through a view of the
+/// whole that goes again: three calls on the thread that allocates the
+/// pages, 0.13 ms for 125 MiB and 1.4 to 1.9 ms for 1.9 GiB under Wine 11.22
+/// (S8's measure). The host keeps what is committed with the section
+/// ([`commits_carry`]), so views mapped later need no call of their own.
+fn commit_whole(handle: HANDLE, size: usize) -> io::Result<()> {
+    use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
+    // SAFETY: a view of all of a section just made, which nobody else has.
+    let view = unsafe { MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, size) };
+    if view.Value.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the view just mapped, all of it.
+    let done = if unsafe { VirtualAlloc(view.Value, size, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    };
+    // SAFETY: our view, used by nothing.
+    unsafe { UnmapViewOfFile(view) };
+    done
+}
+
 struct Section {
     handle: HANDLE,
     pages: usize,
@@ -854,6 +995,9 @@ struct Section {
     /// Pagefile sections made with `SEC_RESERVE` need each mapped view
     /// committed. File sections and Wine's `SEC_COMMIT` sections do not.
     reserved: bool,
+    /// A reserved section whose pages were all committed at its making
+    /// ([`wine_reserved`]): no view of it needs committing.
+    whole: bool,
     /// A view of the whole section, kept ([`Section::window`]); 0 if the
     /// host gave none.
     window: OnceLock<usize>,
@@ -863,6 +1007,12 @@ struct Section {
 
 impl Section {
     fn new(size: usize, pages: usize, dir: Option<&Path>) -> io::Result<Self> {
+        Self::made(size, pages, dir, wine_reserved())
+    }
+
+    /// [`Section::new`]; `wine_reserved`: under Wine a pagefile section is
+    /// made reserved and committed whole ([`wine_reserved`]).
+    fn made(size: usize, pages: usize, dir: Option<&Path>, wine_reserved: bool) -> io::Result<Self> {
         let backing = if let Some(dir) = dir {
             let file = page_file(dir)?;
             let mut returned = 0;
@@ -890,13 +1040,8 @@ impl Section {
         // Wine already implements a committed pagefile section as a sparse
         // file. On Windows, reserve pagefile-backed sections until mapped.
         // A real file mapping takes neither SEC_COMMIT nor SEC_RESERVE.
-        let flags = if backing.is_some() {
-            0
-        } else if on_wine() {
-            SEC_COMMIT
-        } else {
-            SEC_RESERVE
-        };
+        let wine = on_wine();
+        let flags = section_flags(backing.is_some(), wine, wine_reserved);
         // SAFETY: an unnamed section of our file, or the system pagefile as
         // before. The File remains owned by this Section on success.
         let handle = unsafe {
@@ -914,11 +1059,21 @@ impl Section {
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
+        // Under Wine a reserved section is committed whole here. If the host
+        // refuses, its views are committed one by one, as on Windows.
+        let whole = wine && flags == SEC_RESERVE && {
+            let done = commit_whole(handle, size);
+            if let Err(error) = &done {
+                tracing::warn!(pages, %error, "a reserved section was not committed whole: each view of it will be");
+            }
+            done.is_ok()
+        };
         Ok(Self {
             handle,
             pages,
             backing,
             reserved: flags == SEC_RESERVE,
+            whole,
             window: OnceLock::new(),
             committed: (0..pages.div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
@@ -933,8 +1088,13 @@ impl Section {
         self.backing.is_none()
     }
 
+    /// Whether a view of it still needs its pages committed.
+    fn needs_commit(&self) -> bool {
+        self.reserved && !self.whole
+    }
+
     fn commit_view(&self, base: usize, len: usize) -> bool {
-        !self.reserved || commit(base, len)
+        !self.needs_commit() || commit(base, len)
     }
 
     /// Where bytes of `n` pages from page `index` on can be written,
@@ -999,7 +1159,7 @@ impl Section {
         if lean() && done() {
             return true;
         }
-        if self.reserved && !counted(Call::Commit, || commit(base, len)) {
+        if self.needs_commit() && !counted(Call::Commit, || commit(base, len)) {
             return false;
         }
         for p in pages {
@@ -2823,9 +2983,8 @@ fn show_as(base: usize, len: usize, slice: &Slice, own: bool, quiet: bool) -> bo
 
 /// Commits the section pages a view shows (once per page, whichever view).
 fn commit(base: usize, len: usize) -> bool {
-    if on_wine() {
-        return true; // sections are committed whole there
-    }
+    // (Not reached for Wine's committed sections, nor for one committed
+    // whole: `Section::needs_commit`.)
     // SAFETY: `[base, base + len)` is a view of a reserved section.
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
         return true;
@@ -4416,6 +4575,84 @@ mod tests {
         assert!(not_a_directory.is_file());
     }
 
+    /// `VICTORY_WINE_RESERVED_SECTIONS`: not asked for, a section is made as
+    /// before on every host; asked for, Wine's is made as Windows' is. A
+    /// file's takes neither flag whatever is asked. Then the section this
+    /// process makes: by its own environment, which is the switch unset
+    /// unless the run set it
+    /// (`with_reserved_sections_a_title_thread_goes_on_under_wine_too` does,
+    /// for a process of its own).
+    #[test]
+    fn a_section_is_reserved_under_wine_only_when_asked() {
+        assert_eq!(section_flags(false, true, false), SEC_COMMIT, "Wine, not asked: committed, as before");
+        assert_eq!(section_flags(false, true, true), SEC_RESERVE);
+        for asked in [false, true] {
+            assert_eq!(section_flags(false, false, asked), SEC_RESERVE, "Windows is as it was");
+            for wine in [false, true] {
+                assert_eq!(section_flags(true, wine, asked), 0, "a file's section takes neither");
+            }
+        }
+        // (Read here and not through `wine_reserved`: this is what that must answer.)
+        let asked = std::env::var_os("VICTORY_WINE_RESERVED_SECTIONS").is_some_and(|v| v == "1") && commits_carry();
+        let section = Section::new(PAGE, 1, None).unwrap();
+        assert_eq!(section.reserved, !on_wine() || asked);
+        assert_eq!(section.whole, on_wine() && asked);
+        assert_eq!(section.needs_commit(), !on_wine());
+    }
+
+    /// A section made reserved under Wine is committed whole at its making:
+    /// a view of it mapped with no commit of its own is committed, shows
+    /// what another view wrote, takes a protection change and the kernel's
+    /// write, as a view of a committed section does. (On Windows the same
+    /// holds once the pages were committed through any view.)
+    #[test]
+    fn a_reserved_section_serves_views_that_were_not_committed_themselves() {
+        use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+        use windows_sys::Win32::System::Memory::{
+            FILE_MAP_WRITE, MapViewOfFile, PAGE_READONLY, UnmapViewOfFile, VirtualProtect, VirtualQuery,
+        };
+        if !commits_carry() {
+            eprintln!("skipping: this host does not keep a reserved section's commits for its other views");
+            return;
+        }
+        let section = Arc::new(Section::made(2 * PAGE, 2, None, true).unwrap());
+        assert!(section.reserved);
+        assert_eq!(section.whole, on_wine());
+        assert_eq!(section.needs_commit(), !on_wine());
+        let slice = Slice { section: section.clone(), index: 0 };
+        // (Commits the pages on Windows; under Wine there is nothing left to commit.)
+        let mut first = View::map(&slice, 2).unwrap();
+        first.bytes()[PAGE + 19] = 0x5a;
+        // SAFETY: a second view of our section, used and unmapped below.
+        let other = unsafe { MapViewOfFile(section.handle, FILE_MAP_WRITE, 0, 0, 2 * PAGE) };
+        assert!(!other.Value.is_null());
+        let at = other.Value.cast::<u8>();
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        assert!(unsafe { VirtualQuery(other.Value, &mut info, size_of_val(&info)) } != 0);
+        assert_eq!((info.State, info.Protect), (MEM_COMMIT, PAGE_READWRITE));
+        assert!(info.RegionSize >= 2 * PAGE);
+        // SAFETY: the view is two pages, committed, read-write.
+        assert_eq!(unsafe { at.add(PAGE + 19).read_volatile() }, 0x5a);
+        let mut old = 0;
+        // SAFETY: a page of our view, made read-only and read-write again.
+        unsafe {
+            assert!(VirtualProtect(other.Value, PAGE, PAGE_READONLY, &mut old) != 0);
+            assert_eq!(old, PAGE_READWRITE);
+            assert!(VirtualProtect(other.Value, PAGE, PAGE_READWRITE, &mut old) != 0);
+            assert_eq!(old, PAGE_READONLY);
+        }
+        let (bytes, mut done) = ([7u8; 16], 0);
+        // SAFETY: sixteen bytes of ours into the view, by the kernel (as the
+        // GPU side puts back what shaders wrote).
+        assert!(unsafe { WriteProcessMemory(GetCurrentProcess(), at.add(8).cast(), bytes.as_ptr().cast(), 16, &mut done) } != 0);
+        assert_eq!(done, 16);
+        assert_eq!(first.bytes()[8..24], bytes);
+        // SAFETY: our view.
+        unsafe { UnmapViewOfFile(other) };
+    }
+
     #[test]
     fn allocator_refusal_report_names_apu_heap_and_system_commit() {
         let info = PERFORMANCE_INFORMATION {
@@ -5244,6 +5481,31 @@ mod tests {
             assert_eq!(XMemMapPhysicalPages(a, 4, std::ptr::null()), a);
         }
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    /// `VICTORY_WINE_RESERVED_SECTIONS=1`, in a process of its own (the
+    /// switch is read once): the title's thread goes on using the rest of a
+    /// view under Wine too, where without the switch it reads zeros or an
+    /// older value (`a_title_thread_goes_on_using_the_rest_of_a_view`, which
+    /// fails there). The process also checks that its sections are made as
+    /// asked. On Windows the switch does nothing and both pass as they do
+    /// without it.
+    #[test]
+    fn with_reserved_sections_a_title_thread_goes_on_under_wine_too() {
+        if on_wine() && !commits_carry() {
+            eprintln!("skipping: this host does not keep a reserved section's commits for its other views");
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "modules::xmem::tests::a_title_thread_goes_on_using_the_rest_of_a_view",
+                "modules::xmem::tests::a_section_is_reserved_under_wine_only_when_asked",
+            ])
+            .env("VICTORY_WINE_RESERVED_SECTIONS", "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "with the switch the title's thread met memory that was not its view, or the section was not made as asked");
     }
 
     /// `VICTORY_REMAP_MEETS`'s count of views cut ([`victory_gpu::title_memory_meets`]): a view of
