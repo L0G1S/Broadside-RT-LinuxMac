@@ -301,10 +301,12 @@ jobs:
       # for the program), with the lists beside them, so that a fault line the step above
       # did not show can be read afterwards. Also after a step failed or timed out: the
       # build step may have left none, so no files is not an error. No extra permission
-      # or secret: the action uses the job's own runtime token.
+      # or secret: the action uses the job's own runtime token. Information like the step
+      # above: an upload that fails must not turn a job red whose checks passed.
       - name: Keep every test program's whole output
         if: always()
-        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
         with:
           name: linux-test-programs-output
           path: |
