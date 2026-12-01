@@ -1616,3 +1616,95 @@ README meet the moved file at a merge.
   and the honest failure of the two network calls are not made.
 - The small programs and the shim under Proton; the hazard in a run of the
   title.
+
+## Wave 5, the second set: what the findings led to (2026-11-30 to 12-01)
+
+The section above ends with layer changes "not made". Three of them were made
+after it was written, each on the owner's word, and a draft report was
+written. As before, nothing here started the title, touched a graphics card or
+ran on Windows.
+
+**The two network calls fail and the process goes on.** For
+`WSAConnectByList` and `GetAddrInfoExA` only, the layer now asks the host once
+whether it has the function. Where it has it the call goes on as before; where
+it lacks it (Wine, Proton) the first returns FALSE with `WSAEOPNOTSUPP`, the
+second clears its result and returns `WSANO_RECOVERY`, and each logs once what
+it was given. No switch: the condition is that the host has no such function,
+which is never so on Windows, and what it replaces is an abort. Shown: with
+either check taken out the test's process dies with the old panic and exit 9
+(for `GetAddrInfoExA` the first time it was run and not read); with them in,
+the test passes under Wine and in the runner's copy. Not asserted by a test:
+the log lines. Compiled and not run: the test's branch for a host that has the
+functions. For the title this fork is tested with the question was moot: a
+read of its program files (nothing started) found neither name, as an import
+or as bytes; its main program imports the classic socket calls by ordinal and
+`getaddrinfo` and `freeaddrinfo` by name.
+
+**`VICTORY_REMAP_MEETS=1`: two counts.** Off by default. With it, one line
+beside `memory now`, once a second at most and only when a figure changed,
+says how often a view was unmapped whole so that part of it could stay (and
+how many pages the title had not given up were away for it), and how many
+faulted writes were sent back unasked while a change of mapping was under way.
+The counts say how often a title could have met the window, not that it did.
+Shown by tests with constructed state and in processes of their own. No run
+of the title has printed the line.
+
+**`VICTORY_WINE_RESERVED_SECTIONS=1`: the window closed, at a cost.** Off by
+default; the launcher does not set it. The layer made Wine's sections
+committed for a reason of cost and not of correctness: Wine answers questions
+about a committed section's views in the process and asks its server about a
+reserved one's. With the switch a pagefile section is made reserved and
+committed whole once at its making. The test of the hazard,
+`a_title_thread_goes_on_using_the_rest_of_a_view`: under Wine 11.22 failed 50
+of 50 without the switch and passed 250 of 250 with it; under Proton
+Experimental 11.0 failed 6 of 6 without and passed 30 of 30 with it; run again
+on the merged tree, 0 of 6 without and 20 of 20 with it, and `victory-hle`'s
+whole program under Wine then has no failing test (477 passed) where it has
+that one without the switch. **The cost, measured under Wine 11.22** through
+the layer's own calls with a view for each page: a `VirtualQuery` or
+`VirtualProtect` takes 0.4 to 1.9 us without the switch and 3.6 to 8 us with
+it at 2,000 views, 18 to 19 us at 30,000; mapping, a page's first touch and
+the allocation cost the same. **What that does to a frame of the title has
+not been run**; a forecast from two lines of an earlier run's log is 10 to 50
+ms on frames of about 130 ms. Not served, and said in the log: a host that
+does not keep a reserved section's commits for its other views, which is Wine
+10.0 (its server refuses a commit that ends where its view ends; 11.22 and
+Proton's 11.0 do not have that), and sections backed by sparse files.
+`docs/architecture.md` has the switch under "Physical pages".
+
+**A draft for Wine's people**, `docs/wine-report-placeholder-window.md`, not
+sent. No earlier report of the fault was found in the list archives that
+carry Wine's bug and merge request traffic, in the mirrors or by web search.
+Wine's GitLab and Bugzilla themselves answer a script with a bot check and
+were not searched directly: whoever sends the draft searches them in a browser
+first.
+
+**The Linux job's new steps on a real runner.** The run of that change's own
+pull request showed them working: DXC fetched and put beside the programs
+(`victory-gpu` had 5 failing tests there where it had 14, the nine that need
+the compiler passing), and the counts of skips in the results (95 in
+`victory-shader`, 6 in `victory-gpu`, 1 in `victory-hle`).
+
+**The runner's own result for the wave** (run 46603829764, on `main` with the
+first set, the counts and the network change in; the switch for reserved
+sections was merged after it). All 19 programs have their result line, and
+**2 tests fail where 31 did**. Neither is one of the 31:
+`clzero_on_a_guarded_line_goes_through_the_guard` in `victory-loader`, which
+is known to fail now and then, and
+`ask_rest_falls_back_per_piece_when_touching_unwatched_neighbour` in
+`victory-gpu`'s `watch` tests, which failed there for the first time (its
+assertion that a neighbouring address is not watched). The second is in the
+file the counts touched, so it was run in the runner's copy on a build with
+the counts and on one without, the module's tests together, six times each: it
+passed every time on both. One failure in one run, not reproduced and not
+explained. `victory-hle`'s program passed whole on the runner (474 passed),
+the title-thread test among them, which fails every time on the laptop and in
+the copy: also one run, and also not explained. 122 passing tests said they
+skipped, 95 of them in `victory-shader`.
+
+**Still not run:** a title with either switch; Windows; the cost of reserved
+sections under Proton (by the source the server's functions are the same).
+The run that would say whether the window has anything to do with the card's
+faults is one of the title with `VICTORY_WINE_RESERVED_SECTIONS=1` and
+`VICTORY_REMAP_MEETS=1`, through the launcher's `--set`, with its forecast
+written down first.
