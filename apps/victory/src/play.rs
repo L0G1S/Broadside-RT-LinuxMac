@@ -352,18 +352,89 @@ fn clear_shaders_in(cache: &Path) -> std::io::Result<u64> {
     Ok(freed)
 }
 
+/// The prefix [`preload_log`] gives a preload's own log file when `VICTORY_WARM_CHILD_LOGS=1`
+/// runs under Wine (`preload-<play's log name>`).
+const PRELOAD_LOG_PREFIX: &str = "preload-";
+
+/// `VICTORY_WARM_CHILD_LOGS=1` (off by default, read once, matching `warm.rs`): when on under
+/// Wine, [`preload`] gives the `victory preload` child a sibling log file of its own instead of
+/// dropping `VICTORY_LOG_FILE`, so both the preload and its warm children (`warm.rs`, `ChildLog`)
+/// keep their logs on disk without writing into the title's log. Does nothing on Windows.
+fn preload_logs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WARM_CHILD_LOGS").is_some_and(|v| v == "1"))
+}
+
+/// The log file [`preload`] gives `victory preload` beside the start's own log (`parent`):
+/// `preload-<name>` in the same folder.
+fn preload_log(parent: &Path) -> PathBuf {
+    let name = parent.file_name().unwrap_or_default().to_string_lossy();
+    parent.with_file_name(format!("{PRELOAD_LOG_PREFIX}{name}"))
+}
+
+/// The start's log that a preload log (`preload-<play's log>`) or one of its warm children's logs
+/// (`warm-preload-<play's stem>-<slot>.log`) belongs to, if `file` is one of ours.
+fn preload_log_parent(file: &str) -> Option<String> {
+    if let Some(rest) = file.strip_prefix(PRELOAD_LOG_PREFIX) {
+        return (rest.starts_with(LOG_PREFIX) && rest.ends_with(".log")).then(|| rest.to_owned());
+    }
+    let rest = file.strip_prefix("warm-")?.strip_suffix(".log")?;
+    let (stem, slot) = rest.rsplit_once('-')?;
+    let parent_stem = stem.strip_prefix(PRELOAD_LOG_PREFIX)?;
+    (parent_stem.starts_with(LOG_PREFIX) && !slot.is_empty() && slot.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| format!("{parent_stem}.log"))
+}
+
+/// Removes preload logs and their warm-child logs in `dir` whose start's log [`log_file`] has
+/// pruned since. Only names [`preload_log_parent`] recognises.
+fn prune_preload_logs(dir: &Path) {
+    for file in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = file.file_name().to_string_lossy().into_owned();
+        if preload_log_parent(&name).is_some_and(|log| !dir.join(log).exists()) {
+            let _ = std::fs::remove_file(file.path());
+        }
+    }
+}
+
+/// The log file [`preload`] passes to `victory preload` as `VICTORY_LOG_FILE`, when
+/// `VICTORY_WARM_CHILD_LOGS=1` is on under Wine and this start has a log file. `None` without the
+/// switch, on Windows, or when `VICTORY_LOG_FILE` is unset or empty, in which case [`preload`]
+/// removes `VICTORY_LOG_FILE` and tidies nothing, as before.
+fn preload_log_for_child() -> Option<PathBuf> {
+    if !preload_logs_on() || !crate::on_wine() {
+        return None;
+    }
+    let parent = PathBuf::from(std::env::var_os("VICTORY_LOG_FILE").filter(|p| !p.is_empty())?);
+    let dir = parent.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    prune_preload_logs(dir);
+    Some(preload_log(&parent))
+}
+
 /// Runs `victory preload` over the title's folder with this start's settings
 /// (the translations depend on them), then lets the start go on, whatever came of it.
 pub(crate) fn preload(exe: &Path) {
     let folder = exe.parent().map(Path::to_path_buf).unwrap_or_default();
     let began = std::time::Instant::now();
+    let child_log = preload_log_for_child();
+    if let Some(path) = &child_log {
+        println!("Preload log: {} (VICTORY_WARM_CHILD_LOGS=1)", path.display());
+    }
     let done = std::env::current_exe().and_then(|program| {
-        std::process::Command::new(program)
-            .arg("preload")
-            .arg(&folder)
-            // Its own lines in this window; the start's log is the title's.
-            .env_remove("VICTORY_LOG_FILE")
-            .status()
+        let mut command = std::process::Command::new(program);
+        command.arg("preload").arg(&folder);
+        // Without the switch (or on Windows): its own lines in this window; the start's log is
+        // the title's. With VICTORY_WARM_CHILD_LOGS=1 under Wine: a sibling log of its own so the
+        // preload and its warm children (warm.rs, ChildLog) keep their logs without touching the
+        // title's log.
+        match &child_log {
+            Some(path) => {
+                command.env("VICTORY_LOG_FILE", path);
+            }
+            None => {
+                command.env_remove("VICTORY_LOG_FILE");
+            }
+        }
+        command.status()
     });
     let minutes = began.elapsed().as_secs_f64() / 60.0;
     match done {
@@ -3033,5 +3104,111 @@ VICTORY_HDR_WHITE=300
         assert_eq!(memory_warning(32 * GB, &files(&[r"C:\pagefile.sys 16384 20480"])), None, "52 GB");
         assert_eq!(memory_warning(64 * GB, &[]), None);
         assert_eq!(memory_warning(16 * GB, &files(&[r"?:\pagefile.sys"])), None);
+    }
+
+    #[test]
+    fn preload_log_names_and_parents() {
+        let parent = Path::new(r"C:\logs\victory-nvidia-play-20261201-085420-312.log");
+        assert_eq!(
+            preload_log(parent),
+            Path::new(r"C:\logs\preload-victory-nvidia-play-20261201-085420-312.log")
+        );
+        assert_eq!(
+            preload_log_parent("preload-victory-nvidia-play-20261201-085420-312.log").as_deref(),
+            Some("victory-nvidia-play-20261201-085420-312.log")
+        );
+        assert_eq!(
+            preload_log_parent("warm-preload-victory-nvidia-play-20261201-085420-312-0.log").as_deref(),
+            Some("victory-nvidia-play-20261201-085420-312.log")
+        );
+        assert_eq!(
+            preload_log_parent("warm-preload-victory-nvidia-play-20261201-085420-312-12.log").as_deref(),
+            Some("victory-nvidia-play-20261201-085420-312.log")
+        );
+        // Unrelated logs, non-numeric slots and plain warm logs are never matched here.
+        for other in [
+            "victory-nvidia-play-20261201-085420-312.log",
+            "preload-other.log",
+            "warm-victory-nvidia-play-20261201-085420-312-0.log",
+            "warm-preload-victory-nvidia-play-20261201-085420-312-x.log",
+            "warm-preload-other-0.log",
+            "preload-victory-nvidia-play-20261201-085420-312.txt",
+        ] {
+            assert_eq!(preload_log_parent(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn prune_preload_logs_removes_only_orphaned_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept_parent = format!("{LOG_PREFIX}20261201-090000-2.log");
+        let kept_preload = format!("{PRELOAD_LOG_PREFIX}{kept_parent}");
+        let kept_warm = format!("warm-{PRELOAD_LOG_PREFIX}{LOG_PREFIX}20261201-090000-2-0.log");
+        let gone_preload = format!("{PRELOAD_LOG_PREFIX}{LOG_PREFIX}20261130-080000-1.log");
+        let gone_warm = format!("warm-{PRELOAD_LOG_PREFIX}{LOG_PREFIX}20261130-080000-1-0.log");
+        let unrelated = "preload-other.log";
+        for f in [&kept_parent, &kept_preload, &kept_warm, &gone_preload, &gone_warm, &unrelated.to_owned()] {
+            std::fs::write(dir.path().join(f), "x").unwrap();
+        }
+        prune_preload_logs(dir.path());
+        assert!(dir.path().join(&kept_parent).exists());
+        assert!(dir.path().join(&kept_preload).exists());
+        assert!(dir.path().join(&kept_warm).exists());
+        assert!(dir.path().join(unrelated).exists());
+        assert!(!dir.path().join(&gone_preload).exists());
+        assert!(!dir.path().join(&gone_warm).exists());
+    }
+
+    /// Not a test on its own: helper subprocess for `preload_log_for_child_only_with_switch_under_wine`.
+    #[test]
+    fn stand_in_preload_log() {
+        let Some(want) = std::env::var("PLAY_TEST_PRELOAD_PARENT").ok() else { return };
+        let expect = std::env::var("PLAY_TEST_PRELOAD_EXPECT").unwrap();
+        let dir = Path::new(&want).parent().unwrap();
+        let orphan = dir.join(format!("{PRELOAD_LOG_PREFIX}{LOG_PREFIX}1-2-3.log"));
+        let orphan_warm = dir.join(format!("warm-{PRELOAD_LOG_PREFIX}{LOG_PREFIX}1-2-3-0.log"));
+        let got = preload_log_for_child();
+        if expect == "file" && crate::on_wine() {
+            assert_eq!(got, Some(preload_log(Path::new(&want))));
+            assert!(!orphan.exists(), "orphaned preload log should be pruned");
+            assert!(!orphan_warm.exists(), "orphaned preload warm child log should be pruned");
+        } else {
+            assert_eq!(got, None);
+            assert!(orphan.exists(), "without the switch (or on Windows) nothing is tidied");
+            assert!(orphan_warm.exists(), "without the switch (or on Windows) nothing is tidied");
+        }
+    }
+
+    /// `preload_log_for_child` returns a sibling preload log and prunes orphans only under Wine
+    /// with `VICTORY_WARM_CHILD_LOGS=1`; unset, `0`, or on Windows it returns `None` and touches
+    /// nothing.
+    #[test]
+    fn preload_log_for_child_only_with_switch_under_wine() {
+        if std::env::var_os("PLAY_TEST_PRELOAD_PARENT").is_some() {
+            return;
+        }
+        for (switch, expect) in [(Some("1"), "file"), (None, "none"), (Some("0"), "none")] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join(format!("{LOG_PREFIX}20261201-085420-312.log"));
+            std::fs::write(&log, "# header\n").unwrap();
+            std::fs::write(dir.path().join(format!("{PRELOAD_LOG_PREFIX}{LOG_PREFIX}1-2-3.log")), "old").unwrap();
+            std::fs::write(dir.path().join(format!("warm-{PRELOAD_LOG_PREFIX}{LOG_PREFIX}1-2-3-0.log")), "old").unwrap();
+            let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+            run.args(["--exact", "play::tests::stand_in_preload_log", "--test-threads=1"])
+                .current_dir(dir.path());
+            for (name, _) in std::env::vars_os() {
+                if name.to_string_lossy().starts_with("VICTORY_") {
+                    run.env_remove(name);
+                }
+            }
+            run.env("PLAY_TEST_PRELOAD_PARENT", &log)
+                .env("PLAY_TEST_PRELOAD_EXPECT", expect)
+                .env("VICTORY_LOG_FILE", &log);
+            if let Some(value) = switch {
+                run.env("VICTORY_WARM_CHILD_LOGS", value);
+            }
+            let out = run.output().unwrap();
+            assert!(out.status.success(), "{switch:?}: {}", String::from_utf8_lossy(&out.stdout));
+        }
     }
 }
