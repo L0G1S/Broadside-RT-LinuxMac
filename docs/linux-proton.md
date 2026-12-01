@@ -1560,7 +1560,7 @@ programs: 17 of 19 programs pass whole and **2 tests fail where 31 did**:
 - `a_title_thread_goes_on_using_the_rest_of_a_view`, which stays failing with
   the cause above.
 - `a_read_by_range_waits_only_for_a_remapping_that_meets_it`, the other `xmem`
-  test.
+  test, which an eighth branch ends (below).
 
 `victory-gpu` is 1,723 passed and none failed; `victory-hle` now ends with the
 flag (469 passed, 2 failed, no hang). **119 passing tests say they skipped**:
@@ -1570,6 +1570,23 @@ ran 232 tests, all passing; the asset policy passed (508 files); clippy has 104
 findings as on `main`, the same list. The 119 are counted as passes and
 checked less than the tests are for. It is a run on the laptop without a
 display, not on a runner.
+
+**The other `xmem` test** (an eighth branch, tests only). It passed alone and
+failed every time beside the module's other tests (20 of 20), and passes now (0
+of 40 failed; 12 of 12 here and 5 of 5 in the copy when run again). It had
+three causes, none of them the placeholder window. The batched copies take the
+whole of title memory for their first look, and a change of the whole is a wait
+for a read of any range: shown by forcing it; the tests that reach that path
+take one lock now. The switch the test sets is process-wide, and the layer's
+first read of it is a load, the environment and a store, so a thread that had
+loaded "not asked" before the test's set stores "off" over it: shown by forcing
+it (off in 32 of 40 processes). And changes that had read "off" and were queued
+behind another test's read ran during the test's count: seen, not forced. For
+the last two the test reads the switch first, sets it twice 5 ms apart and lets
+queued changes through, which is a mitigation by time and not a proof. Only
+this test sets that switch, so a run does not meet the race; one line in the
+layer would end it and the test's waits with it, and was not made here. With
+the eighth branch merged, one test fails where 31 did.
 
 ### The README
 
