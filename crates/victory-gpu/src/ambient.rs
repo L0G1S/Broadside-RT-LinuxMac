@@ -1941,7 +1941,6 @@ mod tests {
         }
         if ran == 0 {
             eprintln!("skipping: no D3D12 device");
-            return;
         }
     }
 }
