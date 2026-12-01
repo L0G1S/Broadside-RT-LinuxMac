@@ -223,7 +223,8 @@ jobs:
             n=$((n + 1))
             exe=$(realpath "$exe")
             name=$(basename "$exe" .exe); name=${name%-*}
-            log="$out/run-$n.txt"
+            # the program's name is in the file's, so the artifact can be read without results.txt
+            log="$out/run-$n-$name.txt"
             DISPLAY= WAYLAND_DISPLAY= timeout 900 wine "$exe" > "$log" 2>&1 < /dev/null
             code=$?
             tr -d '\r' < "$log" > "$log.lf"
@@ -236,6 +237,22 @@ jobs:
             if [ -z "$line" ]; then
               nores=$((nores + 1))
               line="no result line of its own, wine exit $code"
+              # Before the end: every line with a fault, wherever it is. Wine's debugger writes
+              # the fault line first and its lists of modules and threads after it, so on a
+              # long output the line is far above the last 300 (run 6 of this job: "Unhandled
+              # page fault on read access to ..."). The words are that line's, a test's panic
+              # and Wine's "Unhandled exception". The hits go to a file first, so that
+              # "found none" is a test of the file and not of a second reading. grep joins the
+              # hits whose lines overlap and separates the others with "--". Showing the end
+              # below stays the fallback; this search is the help.
+              echo "::group::$name ($label): every line with a fault or a panic, with its number and 20 lines after it"
+              grep -a -n -A 20 -E 'page fault|panicked at|Unhandled exception' "$log.lf" > "$log.faults"
+              if [ -s "$log.faults" ]; then
+                cat "$log.faults"
+              else
+                echo "no line with page fault, panicked at or Unhandled exception in its $(wc -l < "$log.lf") lines"
+              fi
+              echo "::endgroup::"
               echo "::group::$name ($label): the end of its output"
               # three hundred lines: where Wine's debugger wrote about a crash, its report ends
               # with the lists of modules and threads, and forty lines showed only the threads.
@@ -280,3 +297,21 @@ jobs:
             echo
           } >> "$GITHUB_STEP_SUMMARY"
           [ "$n" -gt 0 ] && [ "$nores" -eq 0 ] && [ "$failed" -eq 0 ]
+      # Every test program's whole output as it came out of Wine (the files are named
+      # for the program), with the lists beside them, so that a fault line the step above
+      # did not show can be read afterwards. Also after a step failed or timed out: the
+      # build step may have left none, so no files is not an error. No extra permission
+      # or secret: the action uses the job's own runtime token.
+      - name: Keep every test program's whole output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-test-programs-output
+          path: |
+            ${{ runner.temp }}/linux-ci/run-*.txt
+            ${{ runner.temp }}/linux-ci/results.txt
+            ${{ runner.temp }}/linux-ci/failed.txt
+            ${{ runner.temp }}/linux-ci/programs.txt
+            ${{ runner.temp }}/linux-ci/build.txt
+          if-no-files-found: ignore
+          retention-days: 30
