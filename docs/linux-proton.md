@@ -388,9 +388,10 @@ The aim of this step is the plan's: started from Steam, the overlay opens and `V
 
 ## Not tested
 
-DLSS in the title, frame generation (DLSS or FSR 3), HDR, other cards and
-drivers, MFG Unlocker on RTX 20 cards or in the title, and long play sessions. Whether DLSS
-needs `PROTON_ENABLE_NVAPI=1` was not tried.
+FSR 3 frame generation, HDR, other cards and drivers, MFG Unlocker on RTX 20
+cards or in the title, and long play sessions. (DLSS in the title and DLSS
+frame generation were first run on the laptop on 2026-12-01: "Runs 6 to 9 on
+the 8 GB laptop".) Whether DLSS needs `PROTON_ENABLE_NVAPI=1` was not tried.
 
 ## Longer runs on an RTX 4090 (2026-11-28)
 
@@ -1646,8 +1647,8 @@ says how often a view was unmapped whole so that part of it could stay (and
 how many pages the title had not given up were away for it), and how many
 faulted writes were sent back unasked while a change of mapping was under way.
 The counts say how often a title could have met the window, not that it did.
-Shown by tests with constructed state and in processes of their own. No run
-of the title has printed the line.
+Shown by tests with constructed state and in processes of their own. Runs 6, 7
+and 9 of the title printed the line ("Runs 6 to 9 on the 8 GB laptop").
 
 **`VICTORY_WINE_RESERVED_SECTIONS=1`: the window closed, at a cost.** Off by
 default; the launcher does not set it. The layer made Wine's sections
@@ -1702,9 +1703,426 @@ the title-thread test among them, which fails every time on the laptop and in
 the copy: also one run, and also not explained. 122 passing tests said they
 skipped, 95 of them in `victory-shader`.
 
-**Still not run:** a title with either switch; Windows; the cost of reserved
-sections under Proton (by the source the server's functions are the same).
+**Still not run:** a title with `VICTORY_WINE_RESERVED_SECTIONS=1` (the count's
+switch was run in runs 6, 7 and 9); Windows; the cost of reserved sections
+under Proton (by the source the server's functions are the same).
 The run that would say whether the window has anything to do with the card's
 faults is one of the title with `VICTORY_WINE_RESERVED_SECTIONS=1` and
 `VICTORY_REMAP_MEETS=1`, through the launcher's `--set`, with its forecast
 written down first.
+
+## Runs 6 to 9 on the 8 GB laptop (2026-12-01)
+
+Four starts of the title on the laptop of the section "Runs on an 8 GB
+laptop", all of the same program (a release build of `main` at `630bbe8`, which
+has the fifth wave's changes, where runs 1 to 4 were `50654c6`), through
+`scripts/play-proton.sh`, Series S profile, a window, Reflex as each says, a
+budget of 4,900 MB, `--set VICTORY_REMAP_MEETS=1` (which only counts), and the
+laptop's own panel on the AMD card, so that every frame is copied across to be
+shown (the launcher said so each time; runs 1 to 4 had a monitor on the NVIDIA
+card's port). Proton Experimental as before, NVIDIA 620.70.06, the driver's
+cache as it was. The dump's files were the same after run 9 (the main session's
+check: 109 files, each with the same size and time as before run 6). No line of
+the card in the kernel's log in any of the four, and each launcher ended with
+status 0. `VICTORY_WINE_RESERVED_SECTIONS` was not set in any.
+
+They are playtests of where `main` stands, not experiments: run 6 differs from
+run 4 in the build, the prefix (a copy of the one runs 4 and 5 had used, so its
+shader translations and its pipeline library were there, where run 4's was new),
+the screen, the count and a PC restarted seven minutes before; run 9 differs
+from run 6 in more things still (below). What they show is what the changes
+together do, not what any one of them does.
+
+### Run 6: ten minutes, no DLSS
+
+`--minutes 10`, DLSS and frame generation off, Reflex off. The launcher asked the
+window to close at ten minutes and ended with status 0; the orderly end ran
+through every step at 0 ms and said that nothing of ours was left in flight.
+
+| Run | What was its own | Frames a second | Slowest line | RAM free, at the start and at least | Pipelines being made, at most | Ended |
+|---|---|---|---|---|---|---|
+| 6 | the build, the warm prefix, the panel on the AMD card, a count | 7.7 (0.6 to 62.6) | 1.6 s | 27 and 4.6 GB | 2 | ten minutes, by the time limit |
+
+(Counted as for the table above: the median, the least and the most of the
+layer's own lines from 60 s after the first of them with 500 draws or more, 86
+lines; the same way applied to runs 1 to 4 gives that table's numbers. The most,
+62.6, is one line of 247 draws a frame; the next is 12.7; with only the lines of
+500 draws or more it is 7.6 (0.6 to 12.7). The tool
+`scripts/summarize-frame-log.py` reads 7.4 (95 samples of 1,000 draws or more)
+and 7.7 for run 4 with the same arguments. The slowest line is taken over the
+whole run, as the table's was.)
+
+- **No fault.** No error and no panic in the layer's log (268 warnings), the
+  card's memory at most 7,763 MB. That is one more clean ten minutes and nothing
+  about why the others were not. Of the five ten-minute runs, runs 1 to 4 and
+  this one, two ended in a card fault (`Xid 13`, `Xid 109`) and three did not.
+  **One clean run does not change the record's statement that the title is not
+  stable on this laptop**; the five are three clean and two faulted.
+- **The rate by minute** (median of the lines with 500 draws or more): 5.0 and
+  4.8 while loading, then 10.5, 8.2, 8.0, 8.7 and 8.9 for five minutes, then 3.8
+  and 2.6 in the last two. Those are lower than any minute of run 4 (its lowest
+  was 4.0, and it went back to 8). Beside them in the log: available RAM fell
+  from 7.2 GB to 5.8 and then 4.6 GB, the layer's own committed memory only from
+  6.0 to 6.4 GB, and the long frames' lines show the lock for the title's memory
+  waited on for 20 s in each of those two minutes (0.6 to 5.7 s in the five
+  before). The layer's once-a-minute memory lines show where the RAM went: its
+  host copies of the title's memory were 6.5 GB, then 7.6 and 9.3 GB in the last
+  three lines, while the process's private bytes rose only from 6,029 to 6,444
+  MB. They coincide with the fall of the rate; the log does not say that one
+  causes the other, and the run ended at ten minutes.
+- **The long frames were not pipelines.** 30 of the layer's lines were over
+  200 ms (run 4, by the same arguments: 26), 6 over 500 ms (run 4: 4), one over
+  a second (1.6 s; runs 2 and 4 had none). Of those over 200 ms, 29 had no
+  pipeline being made and all had the texture queue's "no room, new textures
+  wait" (101 of its 109 lines said it, run 4: 95). Pipelines being made were at
+  most 2 where run 4 had 363, so the warm prefix did what it was kept for, and
+  the frames were slow all the same. 738 per-frame `long frame` lines (a frame
+  of 1.5 times its usual or more): 375 over 200 ms, 88 over 500, 15 over a
+  second, the worst 2.9 s.
+- **Warnings.** The most frequent of 268: 200 of "a texture picked by index
+  changed after its upload" (95 % of them in minutes 4 to 7), 24 of the layer's
+  own reasons for leaving a pipeline to the title, 20 of "a pipeline made from
+  loose parts", 5 of "prelude upload left out".
+
+**The count's result, and what it means.** The line appeared (370 times, from a
+minute in). Its first figure, how often a title's view was unmapped whole so
+that part of it could stay, was **0 in every line**, with 0 pages away for it.
+Its second, faulted writes of the title's threads sent back without asking
+Windows while a change of mapping was under way, rose steadily to **41,497** at
+the end (about 4,000 to 6,500 a minute, fewer in the last) and did not follow the
+slow minutes. The lines on views kept in the books alone
+(`VICTORY_SOFT_VIEWS`, one every 10 s, 59) say that 323,679 views were noted
+with none made on the host in the run and 2 were made, both by a fault of code
+that is not the title's. It means: in this run the title did not give back part
+of a view by the way the count watches, so the window found in "A hazard in Wine
+and Proton" was not met by that way. That does not show the title never does.
+And it means that the title's threads do write while the layer is changing a
+mapping, 41,497 times in ten minutes, and are sent back. It does not show that
+any of them found zero-filled memory, since the count says only that they were
+sent back; and nothing here connects the count, or the window, to the card's
+faults, since no run had one. Whether `VICTORY_WINE_RESERVED_SECTIONS=1` would
+change anything in the frame time is not shown: it was not set. Runs 7 and 9
+printed the same line with the same 0 (below).
+
+**What the person at the keyboard saw in run 6** (their impression, not a
+measurement): "best run yet, looks great, like 90% there, but the slowdown is
+still problematic", and far fewer graphical errors than in the earlier runs. By
+that, the best of the six runs to look at, about nine tenths right by their eye,
+with the slowdowns still a problem for playing. Whether the picture is better
+because of the build, the warm prefix or the panel is not known, as they changed
+together.
+
+### Run 7: DLSS asked for, none loaded (2 min 45 s)
+
+Asked for `--dlss quality --framegen 2` and `VICTORY_REFLEX=on`, and had none of
+it. The prefix's saved F1 rows were DLSS off and frame generation 0, and the
+title's start applies them over the launcher's options: the log's switch list has
+no `VICTORY_DLSS` and no `VICTORY_FRAMEGEN`, the environment says
+`VICTORY_MENU_DLSS=off` and `VICTORY_MENU_FRAMEGEN=0` beside the quality and 2 of
+the options, the fifth line says "Streamline is not loaded (neither VICTORY_DLSS=1
+nor VICTORY_FRAMEGEN=1); Reflex stays off", and no line of Streamline or of DLSS
+per frame follows. The launcher's output says nothing of it. The person ended
+the run from its window after 2 min 45 s (they had used F1 at 1 min 40 s, which
+saved other rows); the orderly end drained, no line of the card in the kernel's
+log. It is too short for the table: its kept lines (from 60 s after the first
+with 500 draws) are the last four or five of 27.
+
+### Run 8: the preload, then 18 s of the title with DLSS loaded
+
+`--dlss performance --no-rr --fg 2 --reflex on`, the three saved rows taken out
+of the prefix's copy, NVIDIA's Streamline 2.14.16 files fetched into the prefix
+by `scripts/get-nvidia-dlss.sh` (which checks no signature on Linux). `victory
+play` then ran a preload by itself before the title, for 9 min 46 s. The code
+does it at the first start of a victory.exe (by its bytes, marked in the prefix's
+`warmed` folder) with frame generation on or ready (`play.rs`); runs 6 and 7 had it off,
+so none had been marked. The launcher's ten minutes, counted from its start,
+ran out 14 s after the title came up; the window was asked to close then.
+
+- **What the preload made.** 3,697 pipelines (the prefix's `warm-done.txt`, 3,697
+  names), the last written 6 min 13 s after the start. `warm-times.txt` holds
+  only the pipelines that took a second or more: 668, of which 251 took 2 s or
+  more, 83 took 5 s, 32 took over 10 s, 2 over 60 s (the slowest 74.6 s); the
+  median of the 668 is 1.7 s. The card's memory in use went from 45 MB to 5.7 GB
+  (a 5 s sample at 3 min) and back to 1.3 to 1.9 GB; RAM available at least 16.7
+  GB. The code makes 13 children at once on this PC (20 threads), and the main
+  session counted 13 by `ps`; no file of the run counts them.
+- **Four hung.** `warm-bad.txt` has four lines, each "hung for 180 s": a child
+  that printed nothing for 180 s was killed by the parent (`warm.rs`). None of the
+  four ever finished (not in `warm-done.txt`, not in `warm-times.txt`); two are
+  in the title's list of pipelines asked for early. The `fp=` they carry is a
+  fingerprint of the translator, the driver, the program's path and the card, the
+  same for all four, not of the pipelines. No log names what kind of pipeline they
+  are; the pipeline book (`known-pipelines.bin`) has their stages, hashes and
+  state. Killing four children that held a device left no line of the card in the
+  kernel's log. The owner has asked for these hangs to be investigated next.
+- **What happened after the last child's file** (01:01:12) and before the
+  title (01:03:58), 2 min 46 s, is not in a file of the run: the preload's own lines
+  go to its window, not to a log. The card held 1.1 to 1.4 GB through most of it.
+- **The title came up at 01:03:58 (09:03:58 by the log's clock, which is UTC)
+  and Streamline loaded.** Lines: DLSS Super
+  Resolution, Frame Generation, Reflex and the latency markers supported; `Streamline
+  loaded ... sdk="2.14.16" ... dlss=true framegen=true mode="performance"`; Super
+  Resolution and Frame Generation loaded (NGX 310.9.16); Reflex options set,
+  `code=0`; the direct queue made through Streamline's device proxy; the swap
+  chain Streamline's proxy at 1920x1080; the title's upscaler made at 1280x720,
+  DLSS asked for 960x540. FSR 3 frame generation said its DLL is missing (AMD's
+  file, not asked for). Before the window closed no frame was upscaled or
+  generated (`0 by DLSS so far`, `0 presents with it on`): run 8 shows that both
+  load and nothing else.
+- **The orderly end did not drain.** With the limit of 10 s, every step was done
+  at 0 ms but "pipeline creations", which ran into the limit ("not drained; the
+  process ends as it did before"); the title's lines say up to 2,603 pipelines
+  being made in its 18 s. The process ended, status 0, no line of the card in the
+  kernel's log.
+- 5,937 lines of ERROR in 15 s, 5,936 of Streamline's `setDynamicMFGParams failed`
+  and one `NvAPI_D3D_SetReflexSync ... failed error -3`: 68 % of the title's 8,707
+  lines.
+
+### Run 9: DLSS and frame generation in play (5 min 14 s)
+
+As run 8 with `--set VICTORY_WARM_JOBS=1` and `--minutes 12`, in a copy of run 8's
+prefix. No preload ran (the mark was in the copy; the title's log begins 7 s
+after the start): whether `VICTORY_WARM_JOBS=1` reaches a preload's children is
+therefore not shown. Pipelines being made: 0 in every line. The person closed the
+window at 5 min 14 s (the limit was twelve minutes); the orderly end drained with
+every step at 0 ms, status 0.
+
+| Run | What was its own | Frames a second | Slowest line | RAM free, at the start and at least | Pipelines being made, at most | Ended |
+|---|---|---|---|---|---|---|
+| 9 | DLSS performance (960x540 to 1920x1080), frame generation 2x, Reflex on, the prefix's pipelines made, five minutes | 6.9 (3.3 to 21.6) rendered; 10.6 shown while frame generation was on | 0.4 s | 28 and 8.2 GB | 0 | closed by the person, 5 min 14 s |
+
+(Five minutes, not ten, and about half of it was the world. The record's method
+taken literally, 34 lines from 60 s after the first with 500 draws or more, gives
+9.6 (3.3 to 806.2): 15 of those 34 lines are menus and loads of under 500 draws
+that read 45 to 806 a second, so the row gives the 19 lines of 500 draws or more. The
+tool reads 5.3 (26 samples, 190.7 ms a frame, 13 over 200 ms, none with a
+pipeline being made). The rate is that of the title's own frames; frame
+generation shows two frames for each. Run 6's figure for the same measure is
+7.4 by the tool.)
+
+By minute of the launcher (rendered, median of the world's lines): 4.3, 4.7, 6.8,
+6.7 and 14.3 (two lines) from the second minute, against run 6's 10.5, 8.2 and 8.0
+in its minutes 3 to 6. The card in use at most 7,548 MB (run 6 in its first five
+minutes: 7,197; at ten: 7,763); the layer's own count 6,126 MB at the end (run 6:
+6,322); RAM available at least 8.2 GB (run 6 in its first five minutes: 7.2 GB).
+The line of the texture queue's room stood at 80 % of the budget in every line, 90 % in
+run 6's (the switch list has `VICTORY_FRAMEGEN_ROOM_RESERVE=1`; the line does not
+give it as the reason); "no room, new textures wait" in 50 of 57 lines (run 6: 101
+of 109).
+
+**What DLSS and frame generation showed, for the first time in the title on this
+laptop** (the record has them played for hours on an RTX 4090):
+
+- **Super Resolution worked.** From the first frame of the world, `DLSS per frame:
+  1.00 upscalings by DLSS, 0.00 failed, 0.00 left to the title's FidelityFX`
+  (283 lines; 0.75 to 1.33 in the world, 0.00 in menus), 853 upscalings by the last
+  line, none failed, none left to the title's own upscaler. The size asked and
+  made: render 960x540, output 1920x1080 (performance mode's optimal size),
+  throughout; the log shows no other size.
+- **Frame generation worked, 2x.** Six stretches with it on, 161 s in all: 853
+  presents with it on and 1,706 frames shown by it, status `0x0` in every one of
+  283 lines; the layer switched it on and off 11 times, off where a present had
+  no new upscaling (menus and loads). While on, the title rendered **5.3 frames
+  a second and frame generation showed 10.6**. The layer's own time for it: the
+  presenting thread 0.06 ms before and 0.14 ms in the present call, an upscaling
+  recorded in 0.32 ms, at the median. Those are the layer's recording of calls;
+  the log has no line for the card's time of an upscaling or of a generated frame.
+- **Reflex** was set (`code=0`, mode on, 30 state lines "low latency available");
+  `NvAPI_D3D_SetReflexSync` failed once with -3, as the plan said it would
+  (dxvk-nvapi does not implement it); what it does to pacing is not shown.
+- **Streamline's own warnings:** 381 of "Frame rate over 100.00ms, reseting frame
+  timer", 5 of "Couldn't lock the mutex on sync present - will skip the present",
+  2 of "Out of order frame - will skip the present".
+- **The errors.** 38,953 lines of ERROR, 38,952 of them `setDynamicMFGParams
+  failed with status 1`, from 10 s to the last second, 10 a second at the median
+  and up to 904, in the menus' and loads' hundreds of presents. **One for each
+  present, exactly**: in all 283 windows of about 1.2 s the count of the error
+  divided by the presents is 1.00, with frame generation off (37,626) and on
+  (1,326). While they were written with it on, the layer's lines say frame
+  generation was working in the same windows (frames shown, status 0x0, none
+  failed). That is 52 % of the log's lines and 43 % of its bytes (7.2 of 16.8 MB)
+  in five minutes. The record has said for the 4090 that it changed nothing
+  visible; the log of run 9 does not contradict it and does not prove it.
+
+**Run 9 against run 6, where the same thing was measured.** Rendered 5.3 against
+7.4 a second (tool; by the record's window 6.9 against 7.7 or 7.6); shown
+10.6 with frame generation. The card's time per frame (the layer's meter, in
+the title's lists) is 72.3 ms at the median against 82.5 ms, the memory is a
+little lower, and the long frames were 1.16 a second against 1.23 (353 in
+five minutes against 738 in ten). The runs also differ in the length (5 and 10
+minutes), the render size (960x540 by DLSS; run 6's saved row says 720 but with
+DLSS off the log names no size), Reflex (on, off), the budget line (80 %, 90 %),
+the prefix (run 9's has the preload's pipelines), the hour and the PC's state
+(run 6 seven minutes after a restart; run 9 an hour on), and the scene is not
+known. So it is not a measure of what DLSS and frame generation cost.
+
+**What the person at the keyboard saw in run 9** (their impression, not a
+measurement; they ended the run themselves, which matches the log's 5 min 14 s):
+"i ended it a bit early. its a bit smoother, but still just barely unplayable and
+there are some graphical pop in issues as well". That is: a little smoother to the
+eye than run 6, still not playable, some graphical pop-in. "Smoother" is not a
+frame rate: set beside the figures, the rendered rate was lower than in run 6
+(5.3 against 7.4) and the shown rate with frame generation higher (10.6, and 11.7
+to 12.5 in minutes 3 to 5), each shown frame after a rendered one being made up by
+frame generation.
+
+### Where the time of a frame goes (runs 6 and 9)
+
+These are the layer's own counts, not a profiler. Several threads work at once,
+so the shares overlap and do not add to 100 %. They say where time is spent in a
+frame, not which change would help most.
+
+First, the periodic frame line, the median over the lines with 500 draws a frame
+or more (run 6: 96 lines; run 9: 28):
+
+| Part | Run 6 | Run 9 |
+|---|---|---|
+| the frame, ms | 135.1 | 164.8 |
+| preparing, ms (of it copies, ms; textures, ms) | 98.5 (37.3; 7.7) | 87.9 (38.0; 8.9) |
+| waiting for the card in submissions (the line's "on the GPU"), ms | 2.8 | 3.6 |
+| copying back, ms | 20.2 | 15.1 |
+| what is left of the frame after those three, ms | 9.6 (7 %) | 32.5 (20 %) |
+| textures waiting | 16,785 | 14,402 |
+
+Preparing and copying back are smaller in run 9 and the wait is 0.8 ms longer,
+and the frame is 30 ms longer: **what the line does not attribute is 32.5 ms of
+run 9's frame against 9.6 ms of run 6's, 23 ms more, and the log does not name
+it.** The line's "on the GPU" is not the card's work: by the code it is the time
+submissions stood waiting for the card after they were prepared (`SUBMISSION_US`
+in `host.rs`). The card's own time is the card meter's, below, and it is much
+larger.
+
+Second, the `long frame` lines summed over all of them (run 6: 738 lines, 205.9 s
+of those frames' own time; run 9: 353 lines, 84.0 s), each part as seconds and as
+a share of that time:
+
+| Part of the long frames | Run 6 | Run 9 |
+|---|---|---|
+| the submitting thread worked | 124.3 s (60 %) | 43.5 s (52 %) |
+| of it the lists' steps; the heaps' records and sweep; asking the write watch | 23 %; 15 %; 13 % | 22 %; 11 %; 11 % |
+| it stood waiting for the card | 14.2 s (7 %) | 7.2 s (9 %) |
+| the card had nothing of ours queued | 106.6 s (52 %) | 54.2 s (65 %) |
+| the line's thread worked | 127.7 s (62 %) | 45.5 s (54 %) |
+| the title waited at presents | 3.7 s (2 %) | 4.8 s (6 %) |
+| lists translated, by workers (may pass 100 %) | 296.5 s (144 %) | 103.3 s (123 %) |
+| storage workers (may pass 100 %) | 159.0 s (77 %) | 91.4 s (109 %) |
+| title memory lock, waited for; held | 91.9 s (45 %); 152.2 s (74 %) | 45.0 s (54 %); 68.4 s (81 %) |
+| title memory changed (times) | 359,344 | 232,582 |
+| reads under the lock that met a change: waited; times | 1.6 s (0.8 %); 42 | **30.6 s (36 %); 1,581** |
+
+- In both runs the submitting thread's own work is half to three fifths of the long
+  frames' time, mostly the lists' steps, the heaps' records and the write watch,
+  and the lock for the title's memory is waited for in a half or more of it and
+  held in three quarters or more (threads add up). The new figure is the reads that
+  met a change under the lock: 1,581 of them waited 30.6 s in run 9, where run 6's
+  42 waited 1.6 s. The log does not say whether that has to do with DLSS and
+  frame generation (Streamline's proxy chain), the length, the scene or the prefix.
+- **The card's share.** The card meter (two timestamps a list, summed per frame
+  over the title's lists and our present copies; its lines of 100 lists or more,
+  450 in run 6 and 132 in run 9) gives the card's own work as **82.5 ms a frame
+  at the median in run 6 and 72.3 ms in run 9**, against frames of 135 and 165
+  ms: about three fifths and two fifths of a frame (medians of different sets of
+  lines, so no finer than that). In the long frames the card had nothing of ours
+  queued for 52 % (run 6) and 65 % (run 9) of their time, and the submitting
+  thread waited for it 7 % and 9 %. What follows, and no more: the card is not
+  busy all the time, so it is not the frame's only limit; and it is not a small
+  part either, since 72 to 82 ms of card work a frame would by itself allow no
+  more than 12 to 14 frames a second, whatever the threads do. In run 9 the
+  card's time per frame was 10 ms shorter and the frame 30 ms longer, so less
+  card work did not bring the frame down. DLSS's upscaling and frame generation
+  add card work whose size the log does not give. Frame generation shows twice
+  the frames and does not raise the rate of the rendered ones. What the card's
+  72 to 82 ms go to is not in these logs: the meter gives the title's lists as
+  one sum, and the run that names the title's commands (`VICTORY_GPU_TIMING`)
+  changes the frame and was not made. The card's memory was full in both runs.
+
+### Issues
+
+Each with where the files show it and what it would take next; no code is
+proposed here.
+
+1. **A saved F1 row overrides the launcher's option, and nothing says so.** Run 7:
+   the options said DLSS quality and frame generation 2, the title's environment
+   carried the saved `off` and `0`, Streamline did not load, the launcher said
+   nothing and the title said it only about Reflex. `--amd` already takes these
+   rows out of the settings file (see "Launcher checks, downloads and soak").
+   Next: one decision, say it or take the rows out, and a dry run that prints
+   the conflict. (F1 saves a row in a running title, as in runs 7 and 9; it
+   takes effect at the next start.)
+2. **A play start with frame generation on starts a preload at full width,
+   unbounded**, at the first start of each victory.exe by its bytes in each
+   prefix. Run 8: 9 min 46 s, 13 children, the card at 5.7 GB. Whether
+   `--set VICTORY_WARM_JOBS=1` reaches the preload's children is not shown (run 9
+   had no preload). Next: a start from a fresh prefix with it set and the card's
+   samples, on the owner's word.
+3. **Four preload children hung for 180 s and were ended by the parent**; the
+   owner asked for this to be investigated. To start from: the four names in
+   `warm-bad.txt`; none finished; two are in the early list; no log names their
+   kind and the pipeline book would; 668 other pipelines took a second or more, 32
+   over 10 s, 2 over 60 s, so slow and hung are different, and 180 s without
+   output is the parent's rule; ending the children left no line of the card in the
+   kernel's log. Next: the four alone with one child and the child's own log
+   (`VICTORY_WARM_CHILD_LOGS=1`; the recipe for one child is in "Test programs
+   under Wine, a copy of the runner, the warm's logs", where `--tool` drops
+   `--set`), with the card's samples, on the owner's word.
+4. **The launcher's time limit counts from the start, preload included.** Run 8's
+   ten minutes ran out 14 s after the title came up. Next: say whether `--minutes`
+   is for the title; run 9 used 12 and had no preload, so it does not test it.
+5. **The orderly end did not drain with pipeline creations in flight** (run 8: the
+   10 s limit ran out at that step with up to 2,603 pipelines being made). The end
+   went on as before, status 0, no card line. Runs 6, 7 and 9 drained. Whether a
+   longer limit would drain was not tried; the limit is a guess.
+6. **Streamline's `setDynamicMFGParams failed` once per present**, with frame
+   generation off as well: 38,952 in run 9, 52 % of the log's lines and 43 % of
+   its bytes in five minutes. Next: why the call fails (the message names
+   `rsync.cpp:660`), whether anything is lost, and what the log's size does in a
+   long run.
+7. **The Reflex call that fails**: `NvAPI_D3D_SetReflexSync ... failed error -3`,
+   once at the start of runs 8 and 9. Options are set and the state lines say low
+   latency is available; what the failure does to pacing is not shown at 190 ms
+   frames.
+8. **The rendered rate with DLSS and frame generation against without**: 5.3
+   rendered and 10.6 shown (run 9) against 7.4 rendered (run 6), under the
+   differences listed above; not a measure of their cost. Next: two runs of
+   one length and route that differ in one thing.
+9. **The fall of the rate at the end of run 6** and its lock waits: the layer's
+   host copies of the title's memory grew by 2.8 GB in the last two minutes, the
+   PC's free RAM fell to 4.6 GB and the rate to 2.6 to 3.8 a second. They coincide;
+   the cause of the growth is not shown, and run 9 was too short (its copies
+   stayed at 4.8 to 6.0 GB). Next: a ten-minute run read minute by minute.
+10. **NVIDIA's files' signatures are not checked on Linux** by the script that
+    fetches them; the layer's own check of the interposer leaves no line in the
+    log of what it found. Next: hashes published with the release, or a line.
+11. **The count says no view was cut, in any run**: 0 times and 0 pages in every
+    line of runs 6 (370), 7 (80) and 9 (174); writes sent back unasked 41,497,
+    10,204 and 23,076. Not shown: whether the title ever gives back part of a view,
+    or what a sent-back write met.
+12. **Graphical pop-in in run 9, as the tester saw it.** The log can say: the
+    texture queue was blocked (50 of 57 lines at a line of 3,920 MB, with 14,402
+    textures waiting at the median), 33 warnings of a texture changed after its upload
+    and uploaded again, 3 preludes left out, 269 draws dropped without a host
+    pipeline at the median (run 6: 388) with 0 pipelines being made. Pop-in
+    could be textures arriving late, pipelines made late, or frame generation's
+    own artefacts at a 190 ms gap (381 Streamline timer warnings): **the log does
+    not settle which**, and no line says a draw was shown with a stand-in. By the
+    counts textures are likelier than pipelines.
+
+13. **The card's own time is 72 to 82 ms a frame at the median**, at the Series
+    S profile on a full 8 GB card (the card meter, above), and it was 10 ms less
+    with DLSS at 960x540, under the differences listed above. By itself that
+    allows 12 to 14 frames a second. Not shown: what on the card takes it. Next:
+    one timing run in a slow scene (`VICTORY_GPU_TIMING`, which names the title's
+    commands and changes the frame), and the same scene with less in the card's
+    memory.
+
+### Not shown
+
+Why run 9's rendered rate is below run 6's; whether frame generation's pictures
+are good (no picture is in the files; the person's words are an impression);
+what the preload did in its last 2 min 46 s and what kind of pipeline the four
+hung ones are; whether the signature check passed; whether the F1 saves of
+run 9 changed the running title (the log shows only 960x540); the cost of DLSS
+and frame generation on the card; any comparison with Windows; the Series X
+profile, ray tracing, FSR 3 frame generation, another card or distribution; a
+longer run with DLSS on. The one clean ten-minute run and the one clean
+five-minute run do not make the title stable here.

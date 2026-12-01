@@ -333,8 +333,10 @@ launcher.
 beside it or in the current folder, with its own defaults
 (`apps/victory/src/play.rs`). Those defaults are not `PLAY.cmd`'s: the cmd
 scripts add switches of their own, among them `VICTORY_PIPELINE_SAMPLER_TABLE=1`
-and the pipelines-from-pieces set. The first start of a new build runs
-`victory preload` before the title; the warm-up restart is opt-in now
+and the pipelines-from-pieces set. The first start of a new build with
+frame generation on or ready runs `victory preload` before the title (on the laptop,
+runs 6 and 7 had it off and none ran; run 8 had it on, and the preload took
+9 min 46 s); the warm-up restart is opt-in now
 (`VICTORY_WARMUP_RESTART`). Every download and every F1 restart runs Windows
 PowerShell, which under Proton is a stub that does nothing and reports
 success (item 2 above), and the Steam stub
@@ -411,8 +413,8 @@ are skipped. Runs so far were started by hand, with a dozen variables.
 **Validation.** L2, three times in a row from an empty prefix, on the laptop:
 one command, no variable typed, the title's world reached; the log folder has
 the run record and the kernel's lines; the start's `Log:` line names the run's
-log. The first start of a new build runs its preload under Proton and then the
-title. F1's SAVE AND RESTART NOW starts the title again. The DLSS files
+log. The first start of a new build with frame generation on or ready runs its preload
+under Proton and then the title. F1's SAVE AND RESTART NOW starts the title again. The DLSS files
 fetched by the script are found by `victory.exe` (no download is tried in its
 log). Started from Steam, the overlay opens and `VICTORY_GAMEPAD_LOG=1` names
 the pad path that answered.
@@ -434,7 +436,8 @@ vkd3d-proton master did not have and which two corrections in the translator
 have since been shown to avoid for one of the seven at the normal stack size
 (on 2026-11-29 all seven became pipelines on the laptop, linux-proton.md); `no host pipeline library: pipelines
 are not kept` (item 4 above); vkd3d-proton's cache refusing a second writer
-during `--preload`, which the first start of every new build now runs; Wine's
+during `--preload`, which the first start of a new build with frame generation
+on or ready now runs; Wine's
 own `d3dcompiler_47` refusing several helpers or dropping their root
 signatures, which turned off the depth planes' pass, keeping the card awake,
 the scatter, the upload check and the tiles' look (DXC was not in the prefix);
@@ -623,8 +626,11 @@ Streamline is loaded from `VICTORY_STREAMLINE_DIR` after `WinVerifyTrust`
 passes on `sl.interposer.dll`, and any failure keeps the title's own upscaling.
 Under Proton: passed without the title on an RTX 3080 (`upscaler-check
 --device`: Streamline 2.14.16, NGX 310.9.16, the signature check passed under
-Wine), and played in the title for hours on an RTX 4090 at Quality. Streamline's
-log showed a memory budget of 0.00 GB under Proton. On Windows, the validation
+Wine), and played in the title for hours on an RTX 4090 at Quality. It also ran in the
+title on the laptop's RTX 5070 at Performance (960x540 to 1920x1080) for five
+minutes on 2026-12-01: 853 upscalings, none failed, none left to the title's own
+upscaler (linux-proton.md, "Runs 6 to 9"). Streamline's log showed a memory
+budget of 0.00 GB under Proton. On Windows, the validation
 passed 15 of 15 on an RTX 5090, 0.48 to 1.11 ms a call at the median
 (docs/upscaler-validation.md).
 
@@ -653,8 +659,11 @@ turns low latency on whatever the choice. Under Proton, dxvk-nvapi turns
 Streamline's calls into `VK_NV_low_latency2` through vkd3d-proton (NVIDIA:
 driver 615 or later and dxvk-nvapi 0.9.3 or later for the Vulkan path; the
 D3D12 path works "out of the box"). In the MFG Unlocker check on an RTX 3080,
-Streamline turned low latency on under Proton. Not tried in the title. There
-are no Windows numbers for it (docs/dlss.md).
+Streamline turned low latency on under Proton. In the title on the laptop
+(2026-12-01, with frame generation) the options were set (`code=0`), the ten-second
+state lines said low latency was available, and `NvAPI_D3D_SetReflexSync` failed
+once with -3; Reflex by itself was not tried in the title. There are no Windows
+numbers for it (docs/dlss.md).
 
 **Validation.** L1: `VICTORY_REFLEX=on upscaler-check --device --present` ends with a
 `Reflex state:` line in which every frame begun had an input sample
@@ -676,7 +685,9 @@ to 6x on an RTX 50; FSR 3 (2x) needs DLSS upscaling on and AMD's two DLLs, for
 which there is no Linux script yet. On Windows, Streamline's own count shows
 exactly 2, 4 and 6 frames for each one rendered (upstream's README). Under Proton: 2x
 worked in the title on an RTX 4090 (`setDynamicMFGParams failed` in
-Streamline's log changed nothing visible); on an RTX 3080 with MFG Unlocker no
+Streamline's log changed nothing visible), and on the laptop's RTX 5070 in a run of
+five minutes (on for 161 s of it: 853 presents with it on, 1,706 frames shown by it, status 0x0; the same
+error once per present, 52 % of that log's lines); on an RTX 3080 with MFG Unlocker no
 frame was generated (`NGX create feature failed 0xbad00002`); FSR 3 and more
 than 2x were not tried. NVIDIA's Linux page lists frame generation and does not
 mention multi frame generation. On Windows frame generation needs the
