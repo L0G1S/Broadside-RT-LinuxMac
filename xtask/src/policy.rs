@@ -255,14 +255,15 @@ mod tests {
 
     /// Whether `powershell.exe` can be started and its parser answers. The stub in a Wine prefix
     /// starts, prints nothing and exits 0, so "could be started" is not enough: a real one is
-    /// asked to parse a hash literal with a duplicate key and to say how many errors it found
-    /// (one). The stub's empty answer is not that. Asked once.
+    /// asked to parse a hash literal with a duplicate key and to say how many errors it found.
+    /// Any count is an answer (which errors a version reports is the tests' own to assert); the
+    /// stub's empty one is not. Asked once.
     fn powershell_parses() -> bool {
         static WORKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *WORKS.get_or_init(|| {
             let script = "$t=$null; $e=$null; [void][System.Management.Automation.Language.Parser]::ParseInput('$x = @{ A = 1; A = 2 }',[ref]$t,[ref]$e); 'parser found ' + $e.Count";
             answer("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", script])
-                .is_some_and(|a| a == "parser found 1")
+                .is_some_and(|a| a.starts_with("parser found "))
         })
     }
 
