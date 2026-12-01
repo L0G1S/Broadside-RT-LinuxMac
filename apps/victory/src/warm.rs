@@ -953,11 +953,17 @@ fn library_set(dir: &Path, keys: &[String], computes: &HashSet<String>, fingerpr
     all
 }
 
-/// The file [`make_giants`] notes its compiles in, one writer: `<fingerprint> <key>` before a
+/// The file [`make_giants`] notes its compiles in, one writer at a time: `<fingerprint> <key>` before a
 /// giant's compile begins, `<fingerprint> <key> over` after it is over. A process that ends inside
 /// a compile leaves the first line alone, which is how the next precompile knows which giant to
 /// keep away from itself ([`unfinished_giants`]). `warm-bad.txt` is the children's to write.
 const GIANTS_BEGUN: &str = "warm-giants-begun.txt";
+
+/// Keeps [`note_giant`]'s appends one at a time inside the process: [`make_giants`] calls it from
+/// several worker threads, and Wine's `FILE_APPEND_DATA` asks the file's size and writes there in
+/// two steps, so concurrent appends overwrite each other and can lose an `over` line (falsely
+/// marking a finished giant as unfinished on the next precompile).
+static GIANTS_OUT: Mutex<()> = Mutex::new(());
 
 /// The keys [`GIANTS_BEGUN`] (`text`) holds under `fingerprint` that were begun and not over:
 /// each key's last line under the fingerprint decides.
@@ -985,8 +991,11 @@ fn unfinished_giants<'a>(text: &'a str, fingerprint: &str) -> HashSet<&'a str> {
 
 /// Appends one line to [`GIANTS_BEGUN`]: the giant `key` is begun, or (`over`) is over. A line
 /// that cannot be written is only a lost note: the giant is then not kept away after a crash.
+/// Serialized through [`GIANTS_OUT`] so concurrent threads in [`make_giants`] do not race under
+/// Wine's two-step append.
 fn note_giant(dir: &Path, fingerprint: &str, key: &str, over: bool) {
     let line = format!("{fingerprint} {key}{}\n", if over { " over" } else { "" });
+    let _guard = lock(&GIANTS_OUT);
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(GIANTS_BEGUN)) {
         let _ = file.write_all(line.as_bytes());
     }
@@ -3131,5 +3140,43 @@ bb 2500
             let out = run.output().unwrap();
             assert!(out.status.success(), "{switch:?}: {}", String::from_utf8_lossy(&out.stdout));
         }
+    }
+
+    /// Concurrent `note_giant` calls from several threads lose no lines under Wine's two-step
+    /// append: every begun+over pair lands whole and `unfinished_giants` sees only the one key
+    /// that was left open on purpose.
+    #[test]
+    fn note_giant_appends_are_serialized_across_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let fp = "0123456789abcdef";
+        let threads = 8usize;
+        let per_thread = 40usize;
+        let start = std::sync::Barrier::new(threads);
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                let (path, start) = (dir.path(), &start);
+                s.spawn(move || {
+                    start.wait();
+                    for i in 0..per_thread {
+                        let key = format!("{t:016x}{i:016x}");
+                        note_giant(path, fp, &key, false);
+                        note_giant(path, fp, &key, true);
+                    }
+                });
+            }
+        });
+        let open_key = "ffffffffffffffff0000000000000001";
+        note_giant(dir.path(), fp, open_key, false);
+        let text = std::fs::read_to_string(dir.path().join(GIANTS_BEGUN)).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            threads * per_thread * 2 + 1,
+            "expected every begun/over line intact; got {}",
+            lines.len()
+        );
+        let unfinished = unfinished_giants(&text, fp);
+        assert_eq!(unfinished.len(), 1, "only the one intentionally unfinished giant should remain: {unfinished:?}");
+        assert!(unfinished.contains(open_key));
     }
 }
