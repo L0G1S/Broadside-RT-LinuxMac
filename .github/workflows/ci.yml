@@ -187,11 +187,14 @@ jobs:
       # the shell has, and with a display the tests may use a real card. A runner
       # has none, but this is the form people copy to their own PC, so it is the
       # form written down here. Not a gate yet because of the tests that fail only
-      # under Wine: 86 on main on the laptop (Wine 11.22, no display), 30 once the
-      # open pull requests that fix tests are merged; the runner's Wine is older, so
-      # its list will differ. It becomes one when the failed list is empty, or each
-      # name left in it is skipped with its reason in the test itself. Doc tests are
-      # not built or run (`cargo test` runs them on Windows).
+      # under Wine: 31 distinct names on the runner at 6a94b9b (run 46590004754; the
+      # laptop's Wine 11.22 gives 31 as well, with a few other names, so the lists
+      # depend on the Wine). The count moves as tests are fixed, so the artifact's
+      # failed.txt is the list to read and no count is kept here. It becomes a gate
+      # when the failed list is empty, or each name left in it is skipped with its
+      # reason in the test itself; the summary's count of skips says how much of a
+      # green result ran. Doc tests are not built or run (`cargo test` runs them on
+      # Windows).
       - name: Build every test program (information)
         continue-on-error: true
         run: |
@@ -214,13 +217,49 @@ jobs:
             echo
           } >> "$GITHUB_STEP_SUMMARY"
           [ "$status" -eq 0 ] && [ "$count" -gt 0 ]
+      # Microsoft's shader compiler (dxcompiler.dll and dxil.dll, about 18 MB of DLLs
+      # from a 46 MB NuGet package, hash-checked by the script) beside the test
+      # programs, where the layer looks for it: nine victory-gpu tests compile their
+      # passes with it and fail without it ("Module not found"). The two files are
+      # kept in the cache in a folder of their own, so that the download is not made
+      # on every run; the script fetches nothing where the files are already there
+      # with the right hash. Information like the steps around it: if the download
+      # fails, those nine tests fail as before.
+      - name: Cache the shader compiler
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/victory-dxc
+          key: dxc-${{ runner.os }}-${{ hashFiles('scripts/get-dxc.sh') }}
+      - name: Put the shader compiler beside the test programs (information)
+        continue-on-error: true
+        run: |
+          dxc="$HOME/.cache/victory-dxc"
+          scripts/get-dxc.sh "$dxc"
+          folders=0
+          while read -r dir; do
+            cp -v "$dxc/dxcompiler.dll" "$dxc/dxil.dll" "$dir/"
+            folders=$((folders + 1))
+          done < <(sed 's/^[^|]*|//' "$RUNNER_TEMP/linux-ci/programs.txt" | xargs -r -n1 dirname | sort -u)
+          echo "the shader compiler is in $folders folder(s) of test programs"
+          [ "$folders" -gt 0 ]
       - name: Run every test program under wine, no display (information)
         continue-on-error: true
+        env:
+          # three of those nine tests (ambient's and streamline's) compile with the
+          # compiler's older HLSL rules and fail without this even with the compiler
+          # beside them. In a container made like the runner: 0 of the nine pass
+          # without the compiler, 6 with the two DLLs alone, 9 with this as well.
+          VICTORY_DXC_HLSL_2018: "1"
         run: |
           set +e
           out="$RUNNER_TEMP/linux-ci"
-          n=0; nores=0; passed=0; failed=0; ignored=0
+          # what the runner starts programs with: a test of paths with non-ASCII letters
+          # passed on the runner and failed in a container that had no UTF-8 locale, so
+          # the runner's own is written down.
+          echo "locale: $(locale 2>&1 | tr '\n' ' ')"
+          n=0; nores=0; passed=0; failed=0; ignored=0; skipped=0
           : > "$out/failed.txt"
+          : > "$out/skipped.txt"
           # from the workspace's root, as the laptop's check does; a program that
           # runs longer than 15 minutes is stopped by timeout and has no result line.
           while IFS='|' read -r label exe; do
@@ -229,7 +268,12 @@ jobs:
             name=$(basename "$exe" .exe); name=${name%-*}
             # the program's name is in the file's, so the artifact can be read without results.txt
             log="$out/run-$n-$name.txt"
-            DISPLAY= WAYLAND_DISPLAY= timeout 900 wine "$exe" > "$log" 2>&1 < /dev/null
+            # --show-output: the harness hides what a passing test printed unless asked, and
+            # a test that cannot run prints `skipping: <what is missing>` and returns, which
+            # counts as a pass. With it the lines come after the run, in a "successes:"
+            # section, one block per passing test that printed anything; nothing else of
+            # the output changes (the result line and the FAILED lines are the same).
+            DISPLAY= WAYLAND_DISPLAY= timeout 900 wine "$exe" --show-output > "$log" 2>&1 < /dev/null
             code=$?
             tr -d '\r' < "$log" > "$log.lf"
             # the program's own result line counts every test of it ("0 filtered out"). A
@@ -241,6 +285,9 @@ jobs:
             if [ -z "$line" ]; then
               nores=$((nores + 1))
               line="no result line of its own, wine exit $code"
+              # the passing tests' lines come at the end of a run, so a program that did not
+              # come to its end has none to count
+              skips=" | skipped: not counted"
               # Before the end: every line with a fault, wherever it is. Wine's debugger writes
               # the fault line first and its lists of modules and threads after it, so on a
               # long output the line is far above the last 300 (run 6 of this job: "Unhandled
@@ -268,13 +315,30 @@ jobs:
               passed=$((passed + $(sed -E 's/.* ([0-9]+) passed.*/\1/' <<< "$line")))
               failed=$((failed + $(sed -E 's/.* ([0-9]+) failed.*/\1/' <<< "$line")))
               ignored=$((ignored + $(sed -E 's/.* ([0-9]+) ignored.*/\1/' <<< "$line")))
+              # The passing tests that said they could not run, once each by name: a block of
+              # the "successes:" section ("---- <test> stdout ----") with a line that begins
+              # `skipping: ` or, in older tests, ends `; skipped`. A failing test's output is
+              # under "failures:" and is not counted: that test did not skip, it failed.
+              awk -v program="$name" '
+                /^successes:$/ { section = "successes"; test = ""; next }
+                /^failures:$/ { section = "failures"; test = ""; next }
+                /^---- .* stdout ----$/ { test = $0; sub(/^---- /, "", test); sub(/ stdout ----$/, "", test); next }
+                section == "successes" && test != "" && (/^skipping: / || /; skipped$/) && !(test in seen) { seen[test] = 1; print program "::" test }
+              ' "$log.lf" > "$log.skips"
+              count=$(wc -l < "$log.skips")
+              cat "$log.skips" >> "$out/skipped.txt"
+              skipped=$((skipped + count))
+              skips=" | skipped: $count"
             fi
-            printf '%-24s %-26s %s\n' "$name" "$label" "$line" | tee -a "$out/results.txt"
+            printf '%-24s %-26s %s%s\n' "$name" "$label" "$line" "$skips" | tee -a "$out/results.txt"
             grep -a '^test .* FAILED$' "$log.lf" | sed "s/^test /$name::/; s/ \.\.\. FAILED\$//" >> "$out/failed.txt"
           done < "$out/programs.txt"
           sort -u "$out/failed.txt" -o "$out/failed.txt"
           echo "::group::failed tests"
           cat "$out/failed.txt"
+          echo "::endgroup::"
+          echo "::group::tests that skipped (passed without running what they test)"
+          cat "$out/skipped.txt"
           echo "::endgroup::"
           {
             echo "### test programs under wine, no display"
@@ -284,6 +348,8 @@ jobs:
             echo "$(wine --version 2>/dev/null | head -n 1), $(grep -m 1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ //')"
             echo
             echo "$n programs, $nores without a result line; $passed passed, $failed failed, $ignored ignored; $(wc -l < "$out/failed.txt") distinct failed names"
+            echo
+            echo "$skipped of the passed tests said they could not run (a skip line, listed below): they are in the count of passed and checked nothing, or less than the test is for"
             echo
             echo "<details><summary>each program's result line</summary>"
             echo
@@ -296,6 +362,13 @@ jobs:
             echo
             echo '```'
             cat "$out/failed.txt"
+            echo '```'
+            echo "</details>"
+            echo
+            echo "<details><summary>tests that skipped</summary>"
+            echo
+            echo '```'
+            cat "$out/skipped.txt"
             echo '```'
             echo "</details>"
             echo
@@ -317,6 +390,7 @@ jobs:
             ${{ runner.temp }}/linux-ci/run-*.txt
             ${{ runner.temp }}/linux-ci/results.txt
             ${{ runner.temp }}/linux-ci/failed.txt
+            ${{ runner.temp }}/linux-ci/skipped.txt
             ${{ runner.temp }}/linux-ci/programs.txt
             ${{ runner.temp }}/linux-ci/build.txt
           if-no-files-found: ignore
