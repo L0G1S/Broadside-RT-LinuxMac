@@ -2991,6 +2991,13 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         if gone != 0 && at >= base && at + size <= end {
             physical.holes.insert(at, size);
         }
+        if gone != 0 && (at < base || at + size > end) {
+            // `VICTORY_REMAP_MEETS=1`, off by default: counts the view cut and the pages that stay,
+            // which are away until the `map` calls below (`victory_gpu::title_memory_cut`). Only
+            // here: a lazy view (above) has no host view, so no moment of this kind.
+            let kept = base.saturating_sub(at) + (at + size).saturating_sub(end);
+            victory_gpu::title_memory_cut((kept / PAGE) as u64);
+        }
         if at < base {
             map(physical, at, base - at, slice.clone());
         }
@@ -5206,6 +5213,68 @@ mod tests {
             assert_eq!(XMemMapPhysicalPages(a, 4, std::ptr::null()), a);
         }
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    /// `VICTORY_REMAP_MEETS`'s count of views cut ([`victory_gpu::title_memory_meets`]): a view of
+    /// four pages that has its last page, then the one before and then the one before that given
+    /// up is cut three times, with three, two and one pages staying; giving up the whole view cuts
+    /// nothing. The switch is read once per process, so the counts are looked at in a process of
+    /// their own ([`views_cut_are_counted`] starts this test in one).
+    #[test]
+    fn views_cut_child() {
+        let Some(switch) = std::env::var_os("VICTORY_XMEM_MEETS_CHILD") else {
+            return;
+        };
+        let asked = std::env::var_os("VICTORY_REMAP_MEETS").is_some_and(|v| v == "1");
+        let pages = allocate(4);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!a.is_null());
+        assert_eq!(XMemMapPhysicalPages(a, 4, pages.as_ptr()), a);
+        let before = victory_gpu::title_memory_meets();
+        for page in [3, 2, 1] {
+            let at = a.wrapping_byte_add(page * PAGE);
+            assert_eq!(XMemMapPhysicalPages(at, 1, std::ptr::null()), at);
+            assert_eq!(XMemMapPhysicalPages(at, 1, pages[page..].as_ptr()), at);
+        }
+        let after = victory_gpu::title_memory_meets();
+        // The whole of what is left of the first page's view: nothing of it stays.
+        assert_eq!(XMemMapPhysicalPages(a, 4, std::ptr::null()), a);
+        let end = victory_gpu::title_memory_meets();
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+        if asked {
+            assert_eq!((after.cut - before.cut, after.kept - before.kept), (3, 3 + 2 + 1), "{before:?} {after:?}");
+            assert_eq!((end.cut - after.cut, end.kept - after.kept), (0, 0), "{after:?} {end:?}");
+            assert_eq!(after.unasked, before.unasked);
+        } else {
+            assert_eq!((before, after, end), (Default::default(), Default::default(), Default::default()));
+        }
+        println!("views_cut_child {}: {before:?} {after:?} {end:?}", switch.to_string_lossy());
+    }
+
+    /// With the switch set a view cut three times counts three (and the pages that stayed); the
+    /// whole of a view given up counts none; with it unset not a count is kept.
+    #[test]
+    fn views_cut_are_counted() {
+        if std::env::var_os("VICTORY_XMEM_MEETS_CHILD").is_some() {
+            return; // this is the child's own run of the test
+        }
+        for asked in [true, false] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", "modules::xmem::tests::views_cut_child", "--nocapture", "--test-threads=1"])
+                .env("VICTORY_XMEM_MEETS_CHILD", if asked { "set" } else { "unset" })
+                .stdin(std::process::Stdio::null());
+            if asked {
+                child.env("VICTORY_REMAP_MEETS", "1");
+            } else {
+                child.env_remove("VICTORY_REMAP_MEETS");
+            }
+            let out = child.output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            // (The marker shows that the child's test ran, and was not left out by its filter.)
+            let marker = format!("views_cut_child {}:", if asked { "set" } else { "unset" });
+            assert!(out.status.success() && said.contains(&marker), "switch {asked}: {:?}\n{said}", out.status);
+        }
     }
 
     /// Many pages in one call: mapped, moved over each other's addresses,
