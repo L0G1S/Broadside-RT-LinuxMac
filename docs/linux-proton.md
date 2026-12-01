@@ -1003,3 +1003,221 @@ user-space driver's calls before the first kernel line include an unmap that
 overlaps a mapping in part, or two threads working on one range. It needs the
 user's word, the monitor on the NVIDIA card's port, and a card with no kernel
 line of its own since the boot.
+
+## Test programs under Wine, a copy of the runner, the warm's logs (2026-11-30, evening)
+
+The fourth wave of the Linux work. Nothing in it started the title or touched a
+graphics card, and none of it ran on Windows. Each change was made on its own
+branch and checked by itself, then the five branches were merged into one test
+tree (which was not pushed) and the checks were run again on that. What was
+shown, and what was not, is said with each. The test programs here are the
+Windows build's own, cross-compiled and run under Wine 11.22 on the
+development laptop without a display, as in the sections above.
+
+**The Linux job keeps every program's output.** In `.github/workflows/ci.yml`,
+the job that runs the test programs under Wine showed a program that ended
+without a result line only by the last 300 lines of its output. Wine's debugger
+writes the fault line first and its lists of modules and threads after it, so on
+the long output of the job's sixth run the fault line was above what was shown,
+and the outputs were not kept. Three things changed, all in that job:
+
+- Each program's whole output is kept as a workflow artifact
+  (`linux-test-programs-output`, 30 days), together with the result list, the
+  failed names, the list of programs and the build's output. The files are named
+  `run-<n>-<program>.txt`. The upload runs after a failed or timed-out step too,
+  continues on error (an upload that fails must not turn a job red whose checks
+  passed) and takes no new permission. The action is `upload-artifact@v7`.
+- For a program with no result line of its own, the step now also prints every
+  line with `page fault`, `panicked at` or `Unhandled exception`, each with its
+  number and the 20 lines after it, before the end of the output, which stays as
+  the fallback. A program that finished gets nothing extra.
+- The two gstreamer packages below.
+
+What showed it: `actionlint` 1.7.12 reports the same six findings in the file as
+before the change. The step's shell was run here on constructed outputs, not on
+a runner: a fault line 2,100 lines above the end is shown; with the search out,
+or with its words broken, it is not; and an output with NUL bytes in it still
+shows its fault line, where the same step with `grep`'s `-a` taken out says "no
+line". **No runner has run any of these changes**: the artifact, the search's
+output in the log and the installed packages are untried there, and the
+action's major is the one its own documentation names, not one tried.
+
+**A copy of the runner, in a container.** What a runner's Wine does with a test
+could not be seen from the laptop, whose Wine is newer and has a sound card and
+a display. A `Containerfile` and a script `runner.sh <program> [filter]`, kept
+outside the repository, make a copy; the lines that matter are these:
+
+```
+FROM docker.io/library/ubuntu:26.04
+RUN apt-get update && apt-get install -y --no-install-recommends wine wine64 libasound2t64 ca-certificates
+ENV WINEARCH=win64 WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml="
+```
+
+and the script runs, with rootless `podman`, `podman run --rm
+--network=none --read-only`, the worktree and the target folder mounted
+read-only at their own host paths (so the program's built-in source paths
+exist, as on the runner), no `--device`, no display variables, a Wine prefix
+made inside the container and thrown away with it, then
+`wine <program> < /dev/null` as the workflow's step does it. It copies the
+runner's Ubuntu release (26.04), its archive's Wine 10.0 and the packages the
+workflow installs, without recommends, without the 32-bit architecture.
+`libasound2t64` is not in the workflow's list: the runner's image already has it
+(its log showed Wine's ALSA driver loaded). **It does not copy** the runner's
+image beyond that, the runner's kernel or processor (a container runs on the
+host's), the build (the programs are built outside and only run in it), or
+anything about a display or a card, which the runner has none of either. That
+the container behaves like the runner is shown only by one program and one test
+below that died there as they did on the runner; nothing else was compared.
+
+It showed two things the laptop could not:
+
+- **Wine 10.0 without a sound card faults in `CreateSourceVoice` on an XMA2
+  format.** The test `xma2_voices_play_through_the_host` in `victory-hle` made
+  the host's mastering voice, which succeeds with no sound device (Wine opens
+  the device later), so the test's own check for a device never fired. Wine then
+  read address `0xdc` inside `xaudio2_9` and the whole program ended there, with
+  no result line, as it did on the runner. In the container a build without the
+  fix died the same way every time it was tried (the whole program once, the
+  test alone six times). The test now asks the layer's own
+  `has_playback_device()` first and returns early on `Some(false)`; every
+  assertion stays for a PC with a device. In the container that test alone says
+  "skipping" and passes, and the whole fixed program reaches its result line
+  (462 passed, 9 failed, no page fault). On the laptop the test still runs and
+  still fails at the assertion that the host takes the XMA2 format (Wine 11.22
+  takes it); that was not looked into, and under `--nocapture` the process then
+  hangs in Wine's debugger at its end, also not looked into.
+- **The media test needs gstreamer's plugins.** `readers_open_files_on_virtual_drives`
+  failed on the runner alone, with `0xc00d36bb`: the runner's Wine has no
+  gstreamer "base" and "good" plugins (installed without recommends), so there
+  is no reader for a WAV file. In the container the
+  test fails without `gstreamer1.0-plugins-base` and `gstreamer1.0-plugins-good`
+  and passes with them. Both packages are now in the workflow's install line,
+  and the comment above it, which said Ubuntu 24.04 and Wine 9.0 and that it had
+  never been run, says 26.04 and 10.0. Not run on a runner.
+
+Seen besides, under plain Wine with no display: Mesa prints `MESA-EGL: pci id`
+lines for the cards' DRM nodes, which Wine 11.22 probes at its start. There was
+no line of the card in the kernel's log from any of these runs.
+
+**Three faults of `victory-hle`'s test program, and their causes.** Each fix is
+in a test, and none changes the layer's own code.
+
+1. *The XMA2 voice test* (above): a missing check for a device, and a crash in
+   Wine's own library.
+2. *`xasync`'s test of a callback that terminates its queue.* The callback
+   signals completion and then, on its own thread, pushes its second event
+   ("returned"); the test's thread could read the list in between and see one.
+   The test now waits until there are two events (two lines in the test's body).
+   Shown: with a 50 ms sleep put before the second push, the unchanged test fails
+   and the waiting one passes; the committed test passed 40 runs of 40 and then
+   10 of 10 again; the whole program twice with this test `ok`. The control:
+   with the second push taken out, the new line fails after 5.6 s with "the
+   callback never returned" and does not hang. **Not shown:** the old failure
+   by chance. It had been seen only under load, these runs were on an idle PC,
+   and how often it failed is not known from them.
+3. *`audio::tests::heap_reuses_freed_addresses`, once in about 15.* The test
+   `heap_state_counts_each_heap` was the one test that takes from the global
+   audio heap without holding `CONTEXT_TESTS` (`heap_alloc` has two callers, and
+   no other unlocked test reaches either: read in the file by the review). Its
+   100 bytes could land in the range the other test had just freed; the third
+   allocation was then aligned past them and the freed range was no longer free
+   whole. The fix is one line, the test taking the lock. Shown: the
+   order forced by a patch fails every time before the fix and cannot happen
+   after; a stress of 20,000 rounds had 894 bad rounds before and 0 after; 60
+   whole-program runs of the unchanged program showed none by chance. The three
+   heap tests together, in two series of 200 and of 150 runs for each program:
+   the unchanged program failed once in 350 (an assertion in `audio.rs`), the
+   fixed one never in 350. One failure in 350 is a thin count and is said to be
+   one; the forced order is the evidence.
+
+How many tests of this program fail under Wine here is not fixed: 7 to 10 in a
+run on the laptop, seven in every run, and
+`xmem::tests::a_read_by_range_waits_only_for_a_remapping_that_meets_it` in 18 of
+30 runs. The 8 that "Under Wine, without a card" gives for `victory-hle` is one
+run's count.
+
+**Under Wine, with `VICTORY_WARM_CHILD_LOGS=1`, the processes of the warm have a
+log file each.** The warm (`victory warm`, and the precompile that calls it)
+starts child processes, and each inherits `VICTORY_LOG_FILE` and appends to the
+parent's log. Wine's append is two steps (see "Under Wine, without a card"), so
+children appending at once write over each other. That is still so by default:
+the change is behind a switch that is off unless it is exactly `1`, and without
+it nothing differs from before, under Wine too. The launcher does not set it.
+With the switch, and only under Wine (`on_wine()`; on Windows an append is one
+step and the switch does nothing), each child is given
+`warm-<the parent log's name>-<slot>.log` beside the parent's log. A slot is the
+lowest free number and is held until the child's process has ended (both places
+that start one wait for it before they return), so a file has one writer at a
+time and there are as many files as children at once; a later child appends to
+the file of an earlier one. The parent's log says where, in one line, the first
+time. Files whose parent log `play` has since pruned are removed then (only
+names of exactly that shape). The names do not begin with the logs' own prefix,
+so `play`'s keeping of the newest thirty logs and the soak's search by that
+prefix pass them by. Nothing in the log's writer changed. The switch reaches a
+precompile as `--set VICTORY_WARM_CHILD_LOGS=1`; `docs/architecture.md` has it
+beside the warm's other switches.
+
+Shown: eight processes writing 150 long lines each through the layer's own
+writer, in a new test (`children_with_a_log_each_write_whole_lines`): every line
+whole with a file each; with one file for all, 143 to 147 of 150 lines a child
+survived in 20 of 20 runs. The control: with every child handed slot 0, three
+tests fail (8,296 torn lines or short files). The switch, each case in a process
+of its own because it is read once: with `1` under Wine the files, the slots and
+the one line; unset, and set to `0`, no file, no slot, the parent's log
+untouched and a file left in the folder still there. Two controls: with the
+switch's check taken out the unset case fails, and with any value taken for on
+the `0` case fails. The warm's tests passed in three runs of the committed
+program. Other tests cover the name, the slots, a run without a log file, and
+the one line and the tidying. **Not covered by a test:** the two lines that pass
+the file to a real child (no test starts one), and Windows, whose branch of the
+tests was not run there. **No real warm was run**, so the files have not been
+seen beside a run's log. Not this: `warm-giants-begun.txt`, where up to four
+threads of one process append, is another race and is left.
+
+**Making the pipelines ahead: what reading the code found.** Nothing was
+started; the launcher's `--dry-run` was run for each of the two steps of the
+recipe and each run again, with the same output byte for byte, and the helper
+scripts that watch a run and read its result were run with none going.
+Everything below is read from the code or computed from it, not seen in a run. A
+recipe (outside the repository) is ready for a session on the card, which needs
+the user's word and runs one program at a time.
+
+- **One child is `--tool warm --used --jobs 1 --limit 1`.** The chunks of a
+  process are `ceil(left / (2 x jobs))` pipelines at most 40, so a limit of 40,
+  as an earlier note had it, makes six children in turn (20, 10, 5, 3, 1, 1),
+  not one. With one child there are two processes and two devices at most, and
+  each ends by itself.
+- **`--tool` drops every `--set`.** The launcher builds the program's line from
+  the words after `--tool` alone, so a `VICTORY_WARM_JOBS=1` given with it never
+  arrives. Its marks also differ from a start's (a switch that the marks
+  hash is unset), so a full precompile does not count what it made as done.
+- **A shell's `export VICTORY_WARM_JOBS=1` does not work either.** The launcher
+  clears every `VICTORY_*` variable of the shell at a real start. A dry run ends
+  before that point, so it would look as if the export had taken. Only
+  `--set` does, with `--precompile`.
+- **The count of children at one job.** A precompile cannot be bounded to one
+  chunk and cannot be stopped from the launcher. By the lists in the prefix of
+  the laptop's runs, it asks for about 2,540 to 5,300 pipelines, which at one job is 68 to
+  137 children in turn, each making a device and ending by `exit(0)`.
+- **Not settled:** the card's memory per parent and child, the children's
+  process name under Wine, how long it takes, and how many processes the
+  default makes under Wine.
+
+**The merged tree's check** (the five branches, a test tree, not pushed; each
+branch touched files none of the others touched, no conflict). Nineteen test
+programs build. Under Wine without a display 31 tests fail, the same 31 by name
+as in the last tree merged before the wave (the 30 of "Under Wine, without a
+card" are an earlier count): 14 in `victory-gpu`, 9 in `victory-hle`, 3 in
+`xtask`, 2 in the `victory` program, and one each in `victory-game` and in the
+`pinned_mod` and `load_probe` programs. The launcher's Python suite ran 232
+tests, all passing; the asset policy passed (507 files); clippy has 104
+findings on `main` and 104 in the merged tree, the same list; no new line of the
+card in the kernel's log. The names being the same means the wave fixed none of
+the failures that remain on the laptop: its test fixes are of a fault that shows
+on a runner and of tests that failed by chance.
+
+**Not run:** the workflow's changes on any runner; a real warm or precompile,
+and so the child's log files beside a real log; anything on a graphics card;
+anything on Windows, where the warm's new code answers none by its own check
+(a test of that is written for Windows and was not run there); the warm's
+switch in a real run.
