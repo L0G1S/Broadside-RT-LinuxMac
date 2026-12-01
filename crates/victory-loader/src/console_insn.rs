@@ -1033,12 +1033,27 @@ mod tests {
         code.extend([0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xd0, 0x72, 0xf4, 0xc3]);
         // SAFETY: memory of our own, written and run inside it.
         unsafe {
-            let low = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
             let high = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE | MEM_TOP_DOWN, PAGE_EXECUTE_READWRITE) as usize;
+            // Probe low 64 KiB-aligned candidate addresses before falling back to an unhinted
+            // allocation: plain VirtualAlloc(NULL) lands near the top in Wine 10.0 (beside
+            // MEM_TOP_DOWN), which otherwise leaves both pages within 4 GiB of each other.
+            let mut low = 0usize;
+            for step in 1usize..=64 {
+                let hint = step * 0x1000_0000;
+                if high.abs_diff(hint) <= 1 << 32 {
+                    continue;
+                }
+                let got = VirtualAlloc(hint as *const _, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+                if got != 0 {
+                    low = got;
+                    break;
+                }
+            }
+            if low == 0 {
+                low = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            }
             assert!(low != 0 && high != 0);
-            // The test's precondition, not the code's: two pages more than 4 GiB apart. A
-            // plain allocation lands low on Windows, but near the top in Wine 10.0 (seen
-            // in a container made like the runner), where the top-down one is too.
+            // The test's precondition, not the code's: two pages more than 4 GiB apart.
             if high.abs_diff(low) <= 1 << 32 {
                 VirtualFree(low as *mut _, 0, MEM_RELEASE);
                 VirtualFree(high as *mut _, 0, MEM_RELEASE);
