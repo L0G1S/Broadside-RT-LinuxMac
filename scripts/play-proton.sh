@@ -37,6 +37,10 @@
 #                       prefix, and Microsoft's DXC into this launcher's cache folder (see below)
 #   --close-on-fault    at the first stop sign (below) ask the title's window to close, once
 #   --minutes <N>       ask the same after N minutes (1 to 1440), whether or not a sign came
+#   --minutes-from-window  count --minutes from when the title's window first opens (so a first-start
+#                       preload does not use up the clock; needs --minutes)
+#   --warm-jobs <N>     VICTORY_WARM_JOBS=<N> (1 to 64): cap the warm's concurrent processes for
+#                       --precompile and automatic first-start preload (refused with --tool)
 #   --tool <words>      run `victory.exe <words>` in the same environment, for example --tool config;
 #                       takes all that follows it, so it goes last (after --dry-run too)
 #   --steam             Steam starts it, and this is the wrapper in its launch options (see below)
@@ -221,7 +225,7 @@ repo=$(dirname "$here")
 game= victory= prefix=${XDG_DATA_HOME:-$HOME/.local/share}/victory-proton/prefix proton= runner=
 res=1440 width= series_s= window= dlss=quality rr=1 fg=ready hdr= hdr_white=203 fps=1000 ui=band
 reflex=boost speed=1 card=auto budget= dxc= plain= null_sink= no_im= proton_log= fetch= dry=
-precompile= every= close_on_fault= minutes= check= amd= given=' ' tool=()
+precompile= every= close_on_fault= minutes= minutes_from_window= warm_jobs= check= amd= given=' ' tool=()
 steam_mode= steam_cmd=() steam_dd=
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/victory-proton
 sets=()
@@ -270,6 +274,8 @@ while (($#)); do
         --dry-run) dry=1 ;;
         --close-on-fault) close_on_fault=1 ;;
         --minutes) need "$@"; minutes=$2; shift ;;
+        --minutes-from-window) minutes_from_window=1 ;;
+        --warm-jobs) need "$@"; warm_jobs=$2; shift ;;
         --check) check=1 ;;
         --steam) steam_mode=1 ;;
         # Steam's command, whole: every word after the first -- is one word of it
@@ -338,6 +344,9 @@ if [[ -n $amd ]]; then
 fi
 [[ -z $budget ]] || whole --vram-budget "$budget" 2048 999999
 [[ -z $minutes ]] || whole --minutes "$minutes" 1 1440
+[[ -z $minutes_from_window || -n $minutes ]] || die "--minutes-from-window needs --minutes <N>"
+[[ -z $warm_jobs ]] || whole --warm-jobs "$warm_jobs" 1 64
+[[ -z $warm_jobs || ${#tool[@]} -eq 0 ]] || die "--warm-jobs passes --set VICTORY_WARM_JOBS, which --tool drops: pass --jobs <N> to --tool warm instead, or use --precompile --warm-jobs <N>"
 # the window is asked to close through wmctrl and nothing else: no signal is ever sent to the run, so
 # without it the options cannot be kept, and a run that was meant to end by itself would go on
 if [[ -n $close_on_fault || -n $minutes ]]; then
@@ -881,6 +890,7 @@ fi
 # layer's own use settled at 6.3 GB with no budget of ours, with 5900 MB and with 4900 MB, the card
 # was full each time, and with the smaller ones more textures waited.
 [[ -z $budget ]] || args+=(--set "VICTORY_VRAM_BUDGET_MB=$budget")
+[[ -z $warm_jobs ]] || args+=(--set "VICTORY_WARM_JOBS=$warm_jobs")
 # The restart switches (see the header), for the title's own start only: after everything here and before the
 # caller's --set, which goes over them. The request's folder is this launcher's own, in the cache, and its name
 # holds the prefix's path so that two launchers on two prefixes do not read one file.
@@ -1156,6 +1166,51 @@ check_saved_settings() {
     fi
 }
 
+# ---- preload bounds and --minutes scope ----
+# Both --precompile and a first-start automatic preload (play.rs: VICTORY_FRAMEGEN=1, no
+# VICTORY_WARMUP_RESTART, and no warmed/<blake3-16> mark yet) spawn cores * 2 / 3 warm children
+# concurrently unless VICTORY_WARM_JOBS is set, each holding a device on the card. Inform the
+# caller on stdout (and in --dry-run) without changing default switches or stderr warnings.
+check_preload_bounds() {
+    local mode=$1 warm_bound=$warm_jobs warmup_restart= s v mark preload_pending=
+    for s in "${sets[@]}"; do
+        case $s in
+            VICTORY_WARM_JOBS=*)
+                v=${s#*=}
+                if [[ $v =~ ^[1-9][0-9]*$ ]]; then warm_bound=$v; else warm_bound=; fi ;;
+            VICTORY_WARMUP_RESTART=*)
+                v=${s#*=}
+                if [[ $v =~ ^[1-9][0-9]*$ ]]; then warmup_restart=$v; else warmup_restart=; fi ;;
+        esac
+    done
+    preload_say() {
+        if [[ $mode == dry ]]; then printf 'preload note: %s\n' "$1"; else say "note: $1"; fi
+    }
+    if [[ -n $precompile ]]; then
+        if [[ -z $warm_bound ]]; then
+            preload_say "--precompile runs warm unbounded (up to two thirds of the cores at once, each holding a card device); pass --warm-jobs <N> or --set VICTORY_WARM_JOBS=<N> to cap it"
+        fi
+        return 0
+    fi
+    # Automatic first-start preload runs when NVIDIA frame generation is ready or on (not --amd,
+    # not --dlss off, not --fg none) and VICTORY_WARMUP_RESTART is unset and the mark is missing.
+    if [[ -z $amd && $dlss != off && $fg != none && -z $warmup_restart ]]; then
+        if command -v b3sum >/dev/null && [[ -f $victory ]]; then
+            mark=$(b3sum --no-names "$victory" 2>/dev/null | cut -c1-16 || true)
+            [[ -z $mark || -f $home_v/warmed/$mark ]] || preload_pending=1
+        elif [[ ! -d $home_v/warmed ]] || ! compgen -G "$home_v/warmed/*" >/dev/null; then
+            preload_pending=1
+        fi
+    fi
+    [[ -n $preload_pending ]] || return 0
+    if [[ -z $warm_bound ]]; then
+        preload_say "first start of this victory.exe with frame generation runs an automatic preload unbounded (up to two thirds of the cores at once, each holding a card device); pass --warm-jobs <N> or --set VICTORY_WARM_JOBS=<N> to cap it"
+    fi
+    if [[ -n $minutes && -z $minutes_from_window ]]; then
+        preload_say "--minutes $minutes counts from the start, including any first-start preload; pass --minutes-from-window to count from when the title's window opens"
+    fi
+}
+
 # ---- --fetch ----
 # What --fetch calls for this start, planned above where each need is looked at (fetch_dlss, fetch_rr,
 # fetch_dxc, fetch_amd, fetch_notes), in this order: NVIDIA's, Microsoft's, AMD's. A script is called only
@@ -1231,9 +1286,10 @@ if [[ -n $dry ]]; then
     for a in "${program[@]}"; do printf 'arg %s\n' "$a"; done
     [[ -z $request ]] || printf 'restart request: %s (the program is given %s)\n' "$request" "$(winpath "$request")"
     [[ -z $close_on_fault ]] || printf 'close on the first stop sign: asks once the window of a process that holds %s, new since the start\n' "${victory##*/}"
-    [[ -z $minutes ]] || printf 'close after %s minutes: asks once the window of a process that holds %s, new since the start\n' "$minutes" "${victory##*/}"
+    [[ -z $minutes ]] || printf 'close after %s minutes%s: asks once the window of a process that holds %s, new since the start\n' "$minutes" "${minutes_from_window:+ from first window}" "${victory##*/}"
     [[ -z $amd || ${#tool[@]} -gt 0 ]] || take_out_rows dry
     [[ ${#tool[@]} -gt 0 ]] || check_saved_settings dry
+    [[ ${#tool[@]} -gt 0 ]] || check_preload_bounds dry
     [[ -z $fetch ]] || fetch_plan dry
     exit 0
 fi
@@ -1280,6 +1336,7 @@ if [[ -n $amd && ${#tool[@]} -eq 0 ]]; then
 fi
 if [[ ${#tool[@]} -eq 0 ]]; then
     check_saved_settings do
+    check_preload_bounds do
 fi
 if [[ -n $no_im ]]; then
     # several threads that open Wine's X11 input method at once corrupted the heap here (docs/linux-proton.md)
@@ -1355,8 +1412,12 @@ tick=5
 told= asked=
 window_before=
 watch() {
-    local t0 now found got why id pid cmd seen name=${victory##*/} noted=
-    t0=$(date +%s)
+    local t0 now found got why id pid cmd seen name=${victory##*/} noted= first_win=
+    if [[ -z $minutes_from_window ]]; then
+        t0=$(date +%s)
+    else
+        t0=
+    fi
     while :; do
         # 0: a line came (none is ever sent), 1: the end of the pipe, over 128: the 5 seconds went by
         got=0
@@ -1374,8 +1435,24 @@ watch() {
                 [[ -z $close_on_fault ]] || why="a stop sign came"
             fi
         fi
+        if [[ -n $minutes && -n $minutes_from_window && -z $t0 ]]; then
+            first_win=
+            while read -r id _ pid _; do
+                [[ -n $id ]] || continue
+                [[ $'\n'$window_before$'\n' != *$'\n'$id$'\n'* ]] || continue
+                [[ $pid =~ ^[1-9][0-9]*$ ]] || continue
+                cmd=$({ tr '\0' ' ' < "/proc/$pid/cmdline"; } 2>/dev/null || true)
+                [[ $cmd == *"$name"* ]] || continue
+                first_win=$id
+                break
+            done < <(timeout 10 wmctrl -lp 2>/dev/null || true)
+            if [[ -n $first_win ]]; then
+                t0=$(date +%s)
+                say "title window $first_win seen: --minutes $minutes starts counting now"
+            fi
+        fi
         now=$(date +%s)
-        if [[ -n $minutes ]] && ((now - t0 >= minutes * 60)); then why=${why:-"$minutes minutes have gone"}; fi
+        if [[ -n $minutes && -n $t0 ]] && ((now - t0 >= minutes * 60)); then why=${why:-"$minutes minutes have gone"}; fi
         [[ -n $why && -z $asked ]] || continue
         # only a window that was not there before the start and belongs to a process that holds the
         # program's file name: another program's window, or an old one of the same, is not asked.

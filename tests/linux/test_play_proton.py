@@ -2423,5 +2423,72 @@ class PlayProton(unittest.TestCase):
         self.assertIn("holds a NUL byte: saved rows not checked", r_nul.stderr)
         self.assertEqual(f.read_bytes(), nul)
 
+    # ---- preload bounds and --minutes-from-window ----
+
+    def test_warm_jobs_option_sets_switch_and_rejects_bad_values_and_tool(self):
+        _, _, sets = self.dry("--warm-jobs", "2")
+        self.assertIn("VICTORY_WARM_JOBS=2", sets)
+        _, _, psets = self.dry("--precompile", "--warm-jobs", "1")
+        self.assertIn("VICTORY_WARM_JOBS=1", psets)
+        _, _, over = self.dry("--warm-jobs", "2", "--set", "VICTORY_WARM_JOBS=1")
+        self.assertEqual([s for s in over if s.startswith("VICTORY_WARM_JOBS=")], ["VICTORY_WARM_JOBS=2", "VICTORY_WARM_JOBS=1"])
+        for wrong in ("0", "02", "65", "x"):
+            r = self.run_it("--warm-jobs", wrong, dry=True)
+            self.assertEqual(r.returncode, 2, wrong)
+            self.assertIn("--warm-jobs is a whole number", r.stderr)
+        r_tool = subprocess.run(self.command("--warm-jobs", "1", "--tool", "warm", "--used", dry=False),
+                                env=self.environment(), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r_tool.returncode, 2)
+        self.assertIn("--warm-jobs passes --set VICTORY_WARM_JOBS, which --tool drops", r_tool.stderr)
+
+    def test_preload_notes_warn_on_unbounded_precompile_and_first_start_framegen(self):
+        r_pre = self.run_it("--precompile", dry=True)
+        self.assertIn("preload note: --precompile runs warm unbounded", r_pre.stdout)
+        self.assertNotIn("preload note:", self.run_it("--precompile", "--warm-jobs", "1", dry=True).stdout)
+        self.assertNotIn("preload note:", self.run_it("--precompile", "--set", "VICTORY_WARM_JOBS=2", dry=True).stdout)
+
+        r_fg = self.run_it("--fg", "2", "--minutes", "10", dlss="quality", dry=True)
+        self.assertIn("preload note: first start of this victory.exe with frame generation runs an automatic preload unbounded", r_fg.stdout)
+        self.assertIn("preload note: --minutes 10 counts from the start, including any first-start preload; pass --minutes-from-window", r_fg.stdout)
+        self.assertIn("close after 10 minutes:", r_fg.stdout)
+
+        r_bounded = self.run_it("--fg", "2", "--warm-jobs", "1", "--minutes", "10", "--minutes-from-window", dlss="quality", dry=True)
+        self.assertNotIn("preload note:", r_bounded.stdout)
+        self.assertIn("close after 10 minutes from first window:", r_bounded.stdout)
+
+        self.assertNotIn("preload note:", self.run_it("--fg", "none", dlss="quality", dry=True).stdout)
+        self.assertNotIn("preload note:", self.run_it("--fg", "2", dlss="off", dry=True).stdout)
+        self.assertNotIn("preload note:", self.run_it("--fg", "2", "--set", "VICTORY_WARMUP_RESTART=60", dlss="quality", dry=True).stdout)
+        # Once a warmed mark exists (and no b3sum disagrees), no first-start preload note is printed.
+        warmed = self.victory_folder() / "warmed"
+        warmed.mkdir(parents=True, exist_ok=True)
+        (warmed / "0123456789abcdef").write_text("warmed\n")
+        no_b3 = ":".join(p for p in self.environment()["PATH"].split(":") if not (Path(p) / "b3sum").exists())
+        r_warmed = self.run_it("--fg", "2", dlss="quality", dry=True, PATH=no_b3)
+        self.assertNotIn("preload note:", r_warmed.stdout)
+
+    def test_minutes_from_window_waits_for_first_window_before_counting(self):
+        r_bad = self.run_it("--minutes-from-window", dry=True)
+        self.assertEqual(r_bad.returncode, 2)
+        self.assertIn("--minutes-from-window needs --minutes", r_bad.stderr)
+
+        # Window opens at 7 s (simulated 7 min). With --minutes 4 --minutes-from-window:
+        # tick 1 at 5 s sees no window (t0 stays unset); tick 2 at 10 s sees window 0x00000002 and starts t0=10 min;
+        # at 13 s (only 3 min after t0) it must NOT have asked to close yet.
+        self.three_windows()
+        r_early = self.run_it("--minutes", "4", "--minutes-from-window",
+                              FAKE_SLEEP="13", FAKE_OPEN_AFTER="7", FAKE_CLOCK_SPEED="60")
+        self.assertEqual((r_early.returncode, self.closed()), (0, []), r_early.stdout + r_early.stderr)
+        self.assertIn("title window 0x00000002 seen: --minutes 4 starts counting now", r_early.stdout)
+
+        # Running through tick 3 at 15 s (5 min after t0=10 min >= 4 min) asks the window to close once.
+        (self.fake / "clock-base").unlink()
+        (self.fake / "windows").write_text(self.window(1, self.old.pid, "an old window"))
+        r_due = self.run_it("--minutes", "4", "--minutes-from-window",
+                            FAKE_SLEEP="18", FAKE_OPEN_AFTER="7", FAKE_CLOCK_SPEED="60")
+        self.assertEqual((r_due.returncode, self.closed()), (0, ["0x00000002"]), r_due.stdout + r_due.stderr)
+        self.assertIn("title window 0x00000002 seen: --minutes 4 starts counting now", r_due.stdout)
+        self.assertIn("4 minutes have gone: asked the window 0x00000002 to close", r_due.stdout)
+
 if __name__ == "__main__":
     unittest.main()
