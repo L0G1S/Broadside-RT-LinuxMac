@@ -3923,6 +3923,18 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
 
+    /// The tests that need the change of mapping of the batched copies
+    /// (`map_aliases_by_page` takes the whole of title memory for its first
+    /// look) to be the only one, or that read in place by range and count the
+    /// reads that had to wait, run one at a time: a change of the whole in
+    /// another test is a wait for a read of any range
+    /// (`a_read_by_range_waits_only_for_a_remapping_that_meets_it`).
+    static WHOLE_CHANGES: Mutex<()> = Mutex::new(());
+
+    fn serial() -> MutexGuard<'static, ()> {
+        WHOLE_CHANGES.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn query(address: *const c_void) -> BasicInformation {
         // SAFETY: plain data; zero is a valid value.
         let mut info: BasicInformation = unsafe { std::mem::zeroed() };
@@ -4553,6 +4565,7 @@ mod tests {
     /// source an earlier range of the same call maps is served.
     #[test]
     fn batched_copies_that_cannot_be_served_change_nothing() {
+        let _serial = serial();
         if side_by_side() <= 1 {
             return;
         }
@@ -5099,8 +5112,26 @@ mod tests {
     /// never meets its gap.
     #[test]
     fn a_read_by_range_waits_only_for_a_remapping_that_meets_it() {
+        let _serial = serial();
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        // The switch is process-wide, and `range_lock` in the layer reads it
+        // for the first time with a load, the environment and a store: a thread
+        // of another test that loaded "not asked yet" before this set stores
+        // "off" over it afterwards, and then every change takes the whole of
+        // title memory and every read apart from it waits. Read it first so
+        // nobody finds it unasked, set it, and set it again after those that
+        // were already on their way have stored.
+        let _ = victory_gpu::title_memory_by_range();
         victory_gpu::set_range_lock(true);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        victory_gpu::set_range_lock(true);
+        // Changes that asked for the whole of title memory while the switch was
+        // off may still be queued behind another test's read in place: each
+        // passes through here once; let them all go before the count starts.
+        for _ in 0..8 {
+            drop(victory_gpu::title_memory_remapping());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let mut pages = [0usize; 6];
         let mut n = 6;
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
@@ -5212,6 +5243,7 @@ mod tests {
     /// given twice in one list, copied by the GPU's mappings and unmapped.
     #[test]
     fn a_scatter_of_many_pages_is_what_one_after_the_other_is() {
+        let _serial = serial();
         const N: usize = 200;
         let pages = allocate(N);
         let a = XMemVirtualAlloc(std::ptr::null_mut(), 2 * N * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE) as usize;
@@ -5277,6 +5309,7 @@ mod tests {
     /// (`a_failed_alias_leaves_the_destination_it_showed`).
     #[test]
     fn a_batched_copy_with_an_unknown_source_leaves_every_destination_it_showed() {
+        let _serial = serial();
         let physical_pages = allocate(4);
         let reserve = |n: usize| {
             XMemVirtualAlloc(
