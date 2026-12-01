@@ -1038,10 +1038,9 @@ before the change. The step's shell was run here on constructed outputs, not on
 a runner: a fault line 2,100 lines above the end is shown; with the search out,
 or with its words broken, it is not; and an output with NUL bytes in it still
 shows its fault line, where the same step with `grep`'s `-a` taken out says "no
-line". **No runner has run any of these
-changes**: the artifact, the search's output in the log and the installed
-packages are untried there, and the action's major is the one its own
-documentation names, not one tried.
+line". **No runner has run any of these changes**: the artifact, the search's
+output in the log and the installed packages are untried there, and the
+action's major is the one its own documentation names, not one tried.
 
 **A copy of the runner, in a container.** What a runner's Wine does with a test
 could not be seen from the laptop, whose Wine is newer and has a sound card and
@@ -1074,22 +1073,23 @@ It showed two things the laptop could not:
 
 - **Wine 10.0 without a sound card faults in `CreateSourceVoice` on an XMA2
   format.** The test `xma2_voices_play_through_the_host` in `victory-hle` made
-  the layer's mastering voice, which succeeds with no sound device (Wine opens
+  the host's mastering voice, which succeeds with no sound device (Wine opens
   the device later), so the test's own check for a device never fired. Wine then
   read address `0xdc` inside `xaudio2_9` and the whole program ended there, with
-  no result line, as it did on the runner. In the container the unchanged
-  program dies twice the same way. The test now asks the layer's own `has_playback_device()`
-  first and returns early on `Some(false)`; every assertion stays for a PC with a
-  device. In the container that test alone says "skipping" and passes, and the
-  whole fixed program reaches its result line (462 passed, 9 failed, no page
-  fault). On the laptop the test still runs and still fails at the assertion
-  that the host takes the XMA2 format (Wine 11.22 takes it); that was not looked
-  into, and under `--nocapture` the process then hangs in Wine's debugger at its
-  end, also not looked into.
+  no result line, as it did on the runner. In the container a build without the
+  fix died the same way every time it was tried (the whole program once, the
+  test alone six times). The test now asks the layer's own
+  `has_playback_device()` first and returns early on `Some(false)`; every
+  assertion stays for a PC with a device. In the container that test alone says
+  "skipping" and passes, and the whole fixed program reaches its result line
+  (462 passed, 9 failed, no page fault). On the laptop the test still runs and
+  still fails at the assertion that the host takes the XMA2 format (Wine 11.22
+  takes it); that was not looked into, and under `--nocapture` the process then
+  hangs in Wine's debugger at its end, also not looked into.
 - **The media test needs gstreamer's plugins.** `readers_open_files_on_virtual_drives`
   failed on the runner alone, with `0xc00d36bb`: the runner's Wine has no
   gstreamer "base" and "good" plugins (installed without recommends), so there
-  is no reader for a WAV file, and Wine's own line says so. In the container the
+  is no reader for a WAV file. In the container the
   test fails without `gstreamer1.0-plugins-base` and `gstreamer1.0-plugins-good`
   and passes with them. Both packages are now in the workflow's install line,
   and the comment above it, which said Ubuntu 24.04 and Wine 9.0 and that it had
@@ -1109,17 +1109,19 @@ in a test, and none changes the layer's own code.
    ("returned"); the test's thread could read the list in between and see one.
    The test now waits until there are two events (two lines in the test's body).
    Shown: with a 50 ms sleep put before the second push, the unchanged test fails
-   and the waiting one passes, 40 runs of 40; the whole program twice with this
-   test `ok`; 10 of 10 again as committed. The control: with the second push
-   taken out, the new line fails after 5.6 s with "the callback never returned"
-   and does not hang. **Not shown:** the old failure rate under load on an idle
-   PC, which was not measured.
+   and the waiting one passes; the committed test passed 40 runs of 40 and then
+   10 of 10 again; the whole program twice with this test `ok`. The control:
+   with the second push taken out, the new line fails after 5.6 s with "the
+   callback never returned" and does not hang. **Not shown:** the old failure
+   by chance. It had been seen only under load, these runs were on an idle PC,
+   and how often it failed is not known from them.
 3. *`audio::tests::heap_reuses_freed_addresses`, once in about 15.* The test
    `heap_state_counts_each_heap` was the one test that takes from the global
    audio heap without holding `CONTEXT_TESTS` (`heap_alloc` has two callers, and
-   no other unlocked test reaches either, as the review checked). Its 100 bytes could land in the range the other test had just freed;
-   the third allocation was then aligned past them and the freed range was no
-   longer free whole. The fix is one line, the test taking the lock. Shown: the
+   no other unlocked test reaches either: read in the file by the review). Its
+   100 bytes could land in the range the other test had just freed; the third
+   allocation was then aligned past them and the freed range was no longer free
+   whole. The fix is one line, the test taking the lock. Shown: the
    order forced by a patch fails every time before the fix and cannot happen
    after; a stress of 20,000 rounds had 894 bad rounds before and 0 after; 60
    whole-program runs of the unchanged program showed none by chance. The three
@@ -1153,21 +1155,22 @@ none of this runs.
 Shown: eight processes writing 150 long lines each through the layer's own
 writer, in a new test (`children_with_a_log_each_write_whole_lines`): every line
 whole with a file each; with one file for all, 143 to 147 of 150 lines a child
-survived in 20 of 20 runs. The control: every child handed slot 0 fails the
-tests (8,296 torn lines or short files). The warm's tests passed in three runs
-of the committed program. Five
-more tests cover the name, the slots, Windows and a run without a log file, and
-the one line and the tidying. **Not covered by a test:** the two lines that pass
-the file to a real child (no test starts one). **No real warm was run**, so the
-files have not been seen beside a run's log. Not this: `warm-giants-begun.txt`,
-where up to four threads of one process append, is another race and is left.
+survived in 20 of 20 runs. The control: with every child handed slot 0, three
+tests fail (8,296 torn lines or short files). The warm's tests passed in three
+runs of the committed program. Five more tests cover the name, the slots,
+Windows and a run without a log file, and the one line and the tidying. **Not
+covered by a test:** the two lines that pass the file to a real child (no test
+starts one). **No real warm was run**, so the files have not been seen beside a
+run's log. Not this: `warm-giants-begun.txt`, where up to four threads of one
+process append, is another race and is left.
 
 **Making the pipelines ahead: what reading the code found.** Nothing was
 started; the launcher's `--dry-run` was run for each of the two steps of the
-recipe and each run again, with the same output byte for byte, and the helper scripts that watch a run and read its result were run
-with none going. Everything below is read from the code or computed from it, not
-seen in a run. A recipe (outside the repository) is ready for a session on the
-card, which needs the user's word and runs one program at a time.
+recipe and each run again, with the same output byte for byte, and the helper
+scripts that watch a run and read its result were run with none going.
+Everything below is read from the code or computed from it, not seen in a run. A
+recipe (outside the repository) is ready for a session on the card, which needs
+the user's word and runs one program at a time.
 
 - **One child is `--tool warm --used --jobs 1 --limit 1`.** The chunks of a
   process are `ceil(left / (2 x jobs))` pipelines at most 40, so a limit of 40,
@@ -1183,8 +1186,8 @@ card, which needs the user's word and runs one program at a time.
   before that point, so it would look as if the export had taken. Only
   `--set` does, with `--precompile`.
 - **The count of children at one job.** A precompile cannot be bounded to one
-  chunk and cannot be stopped from the launcher. By the lists in a copy of a
-  prefix, it asks for about 2,540 to 5,300 pipelines, which at one job is 68 to
+  chunk and cannot be stopped from the launcher. By the lists in the prefix of
+  the laptop's runs, it asks for about 2,540 to 5,300 pipelines, which at one job is 68 to
   137 children in turn, each making a device and ending by `exit(0)`.
 - **Not settled:** the card's memory per parent and child, the children's
   process name under Wine, how long it takes, and how many processes the
