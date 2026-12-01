@@ -551,7 +551,7 @@ available RAM and the most swap in use over a 30-minute run.
 **Feature.** The rebuilt frame pipeline: lists written down and turned into
 D3D12 on threads of ours, one move per byte, the submitting thread in
 parallel. It is what makes this fork the fast one on Windows (21.9 fps median
-against 11.8 with the official settings on an RTX 5090, README).
+against 11.8 with the official settings on an RTX 5090, upstream's README).
 
 **Today.** In the slow scenes single frames take 100 to 400 ms, nearly all on
 the submitting thread asking the write watch and the guards what the title
@@ -674,7 +674,7 @@ fault.
 `--fg-type auto|dlss|fsr|fsr4`. DLSS frame generation is 2x on an RTX 40 and up
 to 6x on an RTX 50; FSR 3 (2x) needs DLSS upscaling on and AMD's two DLLs, for
 which there is no Linux script yet. On Windows, Streamline's own count shows
-exactly 2, 4 and 6 frames for each one rendered (README). Under Proton: 2x
+exactly 2, 4 and 6 frames for each one rendered (upstream's README). Under Proton: 2x
 worked in the title on an RTX 4090 (`setDynamicMFGParams failed` in
 Streamline's log changed nothing visible); on an RTX 3080 with MFG Unlocker no
 frame was generated (`NGX create feature failed 0xbad00002`); FSR 3 and more

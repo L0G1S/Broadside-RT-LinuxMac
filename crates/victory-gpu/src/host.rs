@@ -956,6 +956,9 @@ fn memory_now(video: Option<[u64; 4]>) {
     // One line more with `VICTORY_MEMORY_LINES=1`, off by default: the card's
     // memory the layer holds that no line above names (`crate::memory_lines`).
     crate::memory_lines::log();
+    // And one more with `VICTORY_REMAP_MEETS=1`, when a figure changed: how often a title
+    // thread could have met the moment a view is away (`crate::remap_meets`).
+    crate::remap_meets::log();
 }
 
 /// The number of the newest submission begun, and of the newest of which all

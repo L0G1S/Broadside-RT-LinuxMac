@@ -238,12 +238,45 @@ mod tests {
     use std::path::Path;
     use std::process::Command;
 
+    /// What `program` printed (trimmed) when it could be started and exited 0; `None` otherwise.
+    fn answer(program: &str, args: &[&str]) -> Option<String> {
+        let out = Command::new(program).args(args).output().ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// Whether `git` can be started and says what a git says. Decided by the tool and not by
+    /// the system: a Wine prefix has no `git.exe`, and a prefix that someday has one that works
+    /// gets the test.
+    fn git_works() -> bool {
+        answer("git", &["--version"]).is_some_and(|a| a.starts_with("git version"))
+    }
+
+    /// Whether `powershell.exe` can be started and its parser answers. The stub in a Wine prefix
+    /// starts, prints nothing and exits 0, so "could be started" is not enough: a real one is
+    /// asked to parse a hash literal with a duplicate key and to say how many errors it found.
+    /// Any count is an answer (which errors a version reports is the tests' own to assert); the
+    /// stub's empty one is not. Asked once.
+    fn powershell_parses() -> bool {
+        static WORKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *WORKS.get_or_init(|| {
+            let script = "$t=$null; $e=$null; [void][System.Management.Automation.Language.Parser]::ParseInput('$x = @{ A = 1; A = 2 }',[ref]$t,[ref]$e); 'parser found ' + $e.Count";
+            answer("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", script])
+                .is_some_and(|a| a.starts_with("parser found "))
+        })
+    }
+
     /// Parses `files` (paths relative to `root`) with PowerShell's own parser, which only
     /// parses and runs nothing, and returns one `<file>:<line>: <message>` per parse error.
-    /// Returns `None` when powershell.exe cannot be started (not Windows).
+    /// Returns `None` when powershell.exe cannot be started or its parser does not answer
+    /// ([`powershell_parses`]: not Windows, or a stub).
     fn powershell_parse_errors(root: &Path, files: &[String]) -> Option<Vec<String>> {
         if files.is_empty() {
             return Some(Vec::new());
+        }
+        if !powershell_parses() {
+            return None;
         }
         // Paths go in single quotes with quotes doubled, so no path can end the literal.
         let list = files
@@ -279,6 +312,10 @@ mod tests {
     /// stops the launcher before it starts, and nothing else would notice.
     #[test]
     fn tracked_powershell_scripts_parse() {
+        if !git_works() {
+            eprintln!("skipping: git cannot be started here, and the scripts are listed by it");
+            return;
+        }
         let root = crate::workspace_root();
         let files: Vec<String> = super::list_files(&root, false)
             .unwrap()
@@ -286,7 +323,7 @@ mod tests {
             .filter(|f| f.to_ascii_lowercase().ends_with(".ps1"))
             .collect();
         let Some(errors) = powershell_parse_errors(&root, &files) else {
-            eprintln!("powershell.exe cannot start here; skipping the .ps1 parse check");
+            eprintln!("skipping: powershell.exe cannot start here or its parser does not answer");
             return;
         };
         assert!(errors.is_empty(), "PowerShell parse errors:
@@ -308,6 +345,7 @@ mod tests {
     fn ps1_checker_reports_duplicate_hash_keys() {
         let Some(errors) = parse_constructed("dup", "$s = @{ A = '1'; A = '2' }
 ") else {
+            eprintln!("skipping: powershell.exe cannot start here or its parser does not answer");
             return;
         };
         assert!(
@@ -320,6 +358,7 @@ mod tests {
     fn ps1_checker_accepts_distinct_hash_keys() {
         let Some(errors) = parse_constructed("ok", "$s = @{ A = '1'; B = '2' }
 ") else {
+            eprintln!("skipping: powershell.exe cannot start here or its parser does not answer");
             return;
         };
         assert!(errors.is_empty(), "{errors:?}");
@@ -328,6 +367,10 @@ mod tests {
     /// Enforces the policy wherever tests run, even in clones without the hook.
     #[test]
     fn repository_passes_policy() {
+        if !git_works() {
+            eprintln!("skipping: git cannot be started here, and the files are listed by it");
+            return;
+        }
         super::run(&crate::workspace_root(), false).unwrap();
     }
 

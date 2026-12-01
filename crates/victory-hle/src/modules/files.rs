@@ -1814,6 +1814,24 @@ mod tests {
         // SAFETY: the host's `WerUnregisterFile(PCWSTR)`.
         let unregister = unsafe { std::mem::transmute::<usize, Unregister>(unregister) };
         let host = w(&host.to_string_lossy());
+        // The host's own answer first, on the host path: a host whose
+        // `WerRegisterFile` is a stub (Wine answers E_NOTIMPL, 0x80004001)
+        // cannot register anything, whatever path we pass it, so there is
+        // nothing to show about ours. The probe is taken back at once, so the
+        // assertions below start from the same state as without it.
+        type Register = extern "system" fn(*const u16, u32, u32) -> i32;
+        let Some(register) = crate::host::function("kernel32.dll", "WerRegisterFile") else {
+            eprintln!("skipping: kernel32.dll lacks WerRegisterFile");
+            return;
+        };
+        // SAFETY: the host's `WerRegisterFile(PCWSTR, WER_REGISTER_FILE_TYPE, DWORD)`.
+        let register = unsafe { std::mem::transmute::<usize, Register>(register) };
+        let answer = register(host.as_ptr(), 2, 0);
+        if answer != 0 {
+            eprintln!("skipping: the host's WerRegisterFile answered {answer:#x}");
+            return;
+        }
+        assert_eq!(unregister(host.as_ptr()), 0, "the probe is taken back");
         // WerRegFileTypeOther, no flags.
         let virtual_path = w(&format!(r"{letter}:\title.log"));
         assert_eq!(WerRegisterFile(virtual_path.as_ptr(), 2, 0), 0);

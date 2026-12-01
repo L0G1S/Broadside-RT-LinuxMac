@@ -8,6 +8,16 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 
+/// A folder that is still there when the test ends. A module that is loaded is for good, and the
+/// tests of this file share one process. Under Wine a later load can come back as an earlier module
+/// (named after the earlier file, so a lookup by the new name finds nothing) when the new file is an
+/// identical copy of a loaded one, or when a deleted folder's file index is given again to a new
+/// file. So each test loads a different DLL, from a folder that stays (Windows could not delete a
+/// loaded DLL either).
+fn folder_that_stays() -> std::path::PathBuf {
+    tempfile::tempdir().unwrap().keep()
+}
+
 /// Whether this process has a module of that name loaded.
 fn is_loaded(name: &str) -> bool {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -17,9 +27,9 @@ fn is_loaded(name: &str) -> bool {
 
 #[test]
 fn wrong_hash_is_refused_and_right_hash_loads() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = folder_that_stays();
     let name = "victory-pin-test.dll";
-    let dll = dir.path().join(name);
+    let dll = dir.join(name);
     // Any loadable DLL will do.
     std::fs::copy(r"C:\Windows\System32\version.dll", &dll).unwrap();
     let right = sha256_hex(&std::fs::read(&dll).unwrap()).unwrap();
@@ -47,21 +57,27 @@ fn missing_file_is_unreadable() {
 
 #[test]
 fn junction_is_resolved_to_the_hashed_file() {
-    let dir = tempfile::tempdir().unwrap();
-    let real = dir.path().join("real");
+    let dir = folder_that_stays();
+    let real = dir.join("real");
     std::fs::create_dir(&real).unwrap();
     let name = "victory-pin-junction.dll";
-    std::fs::copy(r"C:\Windows\System32\version.dll", real.join(name)).unwrap();
+    // Not `version.dll`, which the test above loads (see `folder_that_stays`).
+    std::fs::copy(r"C:\Windows\System32\msimg32.dll", real.join(name)).unwrap();
     let right = sha256_hex(&std::fs::read(real.join(name)).unwrap()).unwrap();
     // A junction to that folder; the load goes in through it.
-    let link = dir.path().join("link");
+    let link = dir.join("link");
     let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&real).output().unwrap();
-    assert!(made.status.success(), "mklink /J failed");
+    if !made.status.success() {
+        // Wine 10.0's `cmd` cannot make one ("Failed to open"); Windows and Wine 11 can.
+        let said = String::from_utf8_lossy(&made.stdout).to_string() + &String::from_utf8_lossy(&made.stderr);
+        eprintln!("skipping: this host cannot make a directory junction (`mklink /J`: {})", said.trim());
+        return;
+    }
     load_pinned_mod("pin test", &link.join(name), &right).expect("loads through the junction");
     // The module is the target's file, not the junction's spelling.
     let got = loaded_module_path(name).expect("loaded");
     let want = std::fs::canonicalize(real.join(name)).unwrap();
-    let want = want.to_string_lossy().trim_start_matches(r"\?\").to_ascii_lowercase();
+    let want = want.to_string_lossy().trim_start_matches(r"\\?\").to_ascii_lowercase();
     assert_eq!(got.to_string_lossy().to_ascii_lowercase(), want);
 }
 

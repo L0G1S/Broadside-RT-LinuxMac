@@ -3012,6 +3012,11 @@ mod tests {
     fn flight_texture_back_ranges_refuse_stale_shadow_holder() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         const LEN: usize = 64 << 10;
+        if crate::host::host().is_none() {
+            // the shadow's copy needs the host's device
+            eprintln!("skipping: no D3D12 device");
+            return;
+        }
         // SAFETY: private committed test pages kept alive for the registered Shadow.
         let start = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert_ne!(start, 0);

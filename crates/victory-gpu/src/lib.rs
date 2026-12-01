@@ -45,6 +45,10 @@ mod copystat;
 mod memprobe;
 #[cfg(windows)]
 mod memory_lines;
+#[cfg(windows)]
+mod remap_meets;
+#[cfg(windows)]
+pub use remap_meets::{Figures as RemapMeets, title_memory_cut, title_memory_meets};
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]

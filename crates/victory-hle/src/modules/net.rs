@@ -32,9 +32,11 @@ const SOCKET_ERROR: i32 = -1;
 const INVALID_SOCKET: Socket = !0;
 const WSAEINVAL: i32 = 10022;
 const WSAEADDRNOTAVAIL: i32 = 10049;
+const WSAEOPNOTSUPP: i32 = 10045;
 const WSAENETUNREACH: i32 = 10051;
 const WSASERVICE_NOT_FOUND: i32 = 10108;
 const WSAHOST_NOT_FOUND: i32 = 11001;
+const WSANO_RECOVERY: i32 = 11003;
 const ERROR_WINHTTP_CANNOT_CONNECT: u32 = 12029;
 const ERROR_WINHTTP_AUTODETECTION_FAILED: u32 = 12180;
 const AF_INET: u16 = 2;
@@ -81,6 +83,17 @@ fn once(what: &'static str, destination: String) {
         tracing::info!(%destination, "{what}");
         seen.push((what, destination));
     }
+}
+
+/// Whether the host's ws2_32 has `name`, asked once per function through the
+/// caller's `cell`. `host!` panics for a function the host lacks, which ends
+/// the process (a panic cannot leave an `extern "system"` function); every
+/// function but these two is one every host has. Wine's ws2_32 has neither
+/// `WSAConnectByList` nor `GetAddrInfoExA` (seen in a run, and in Proton
+/// Experimental's file), Windows has both, so there the answer is always yes
+/// and the call goes on to `host!` exactly as before.
+fn host_has(cell: &'static std::sync::OnceLock<bool>, name: &'static str) -> bool {
+    *cell.get_or_init(|| crate::host::function("ws2_32.dll", name).is_some())
 }
 
 fn wsa_error(code: i32) {
@@ -303,7 +316,13 @@ struct SocketAddress {
     len: i32,
 }
 
-/// Every candidate must be loopback.
+/// Every candidate must be loopback. A host without the function (Wine's
+/// ws2_32) cannot connect by list, and the layer does not do it by other
+/// means: it returns FALSE with `WSAEOPNOTSUPP` ("operation not supported"),
+/// the one documented code that says the system cannot do this, not that
+/// the network or the peer is at fault (so a program does not retry, and a
+/// program that falls back to `connect` over the addresses itself does), and
+/// logs the addresses it was given. Read from the code, not shown by a title.
 pub extern "system" fn WSAConnectByList(
     s: Socket,
     list: *const u8,
@@ -314,6 +333,7 @@ pub extern "system" fn WSAConnectByList(
     timeout: *const c_void,
     reserved: *mut c_void,
 ) -> i32 {
+    let mut candidates = None;
     if !list.is_null() {
         // SAFETY: the title passes a `SOCKET_ADDRESS_LIST`.
         let entries = unsafe {
@@ -326,6 +346,25 @@ pub extern "system" fn WSAConnectByList(
         {
             return 0;
         }
+        candidates = Some(entries);
+    }
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !host_has(&HAS, "WSAConnectByList") {
+        // The text of the line is made here, where it is used, and not before
+        // the host is asked.
+        let given = candidates.map_or_else(
+            || "no list".to_owned(),
+            |entries| {
+                entries
+                    .iter()
+                    .map(|e| shown(socket_addr(e.addr, e.len)))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            },
+        );
+        once("the host lacks WSAConnectByList, connect refused", given);
+        wsa_error(WSAEOPNOTSUPP);
+        return 0;
     }
     host!("ws2_32.dll", "WSAConnectByList": extern "system" fn(Socket, *const u8, *mut u32, *mut c_void, *mut u32, *mut c_void, *const c_void, *mut c_void) -> i32)(
         s, list, local_len, local, remote_len, remote, timeout, reserved,
@@ -568,11 +607,16 @@ pub extern "system" fn bind(s: Socket, name: *const u8, len: i32) -> i32 {
 
 // Forward lookups.
 
-fn blocked_lookup(result: *mut *mut c_void) -> i32 {
+/// Clears a title's result slot, as a refusing lookup must.
+fn clear_result(result: *mut *mut c_void) {
     if !result.is_null() {
         // SAFETY: a non-null result points to the caller's output slot.
         unsafe { result.write(std::ptr::null_mut()) };
     }
+}
+
+fn blocked_lookup(result: *mut *mut c_void) -> i32 {
+    clear_result(result);
     WSAHOST_NOT_FOUND
 }
 
@@ -618,6 +662,23 @@ pub extern "system" fn GetAddrInfoExA(
 ) -> i32 {
     if !resolvable(narrow(name)) {
         return blocked_lookup(result);
+    }
+    // A host without the function (Wine's ws2_32) cannot look this name up
+    // and the layer does not do it by other means: the call returns
+    // `WSANO_RECOVERY` ("a nonrecoverable failure in name resolution"), a
+    // code the function documents, which unlike `WSAHOST_NOT_FOUND` does not
+    // say the name does not exist (it is `localhost` or a literal here) and
+    // unlike `WSATRY_AGAIN` does not ask for a retry. The return value is the
+    // error, as it is for every code this function gives; the result slot is
+    // cleared. The name it was given is logged.
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !host_has(&HAS, "GetAddrInfoExA") {
+        once(
+            "the host lacks GetAddrInfoExA, lookup refused",
+            narrow(name).unwrap_or_else(|| "no name".into()),
+        );
+        clear_result(result);
+        return WSANO_RECOVERY;
     }
     host!("ws2_32.dll", "GetAddrInfoExA": extern "system" fn(*const c_char, *const c_char, u32, *const c_void, *const c_void, *mut *mut c_void, *const c_void, *mut c_void, *const c_void, *mut Handle) -> i32)(
         name, service, namespace, provider, hints, result, timeout, overlapped, completion, handle,
@@ -1135,24 +1196,47 @@ mod tests {
             assert_eq!((given, last_error()), (0, error), "{name}");
             close(s);
         }
-        // A loopback literal reaches the listener through the host.
-        let s = dual_stack(1, 6);
-        let null = std::ptr::null_mut();
-        let (node, service) = (w("127.0.0.1"), w(&port.to_string()));
-        let given = WSAConnectByNameW(
-            s,
-            node.as_ptr(),
-            service.as_ptr(),
-            null,
-            null.cast(),
-            null,
-            null.cast(),
-            null.cast(),
-            null.cast(),
-        );
-        assert_eq!(given, 1, "error {}", last_error());
-        listener.accept().unwrap();
-        close(s);
+        // A loopback literal reaches the listener through the host. The host
+        // is asked first, by itself: Wine's `WSAConnectByNameW` looks the name
+        // up for the family of the socket, and for an IPv6 socket the lookup of
+        // an IPv4 literal fails with -9, which is no Winsock code (it is
+        // glibc's EAI_ADDRFAMILY, handed through unchanged: in a run here the
+        // host's `GetAddrInfoW("127.0.0.1")` gave 0 for family 0 and 2 and -9
+        // for 23; `WSAConnectByNameW` gave 1 on an IPv4 socket and -9 on an
+        // IPv6 one, dual-stack or not). Windows connects. Only this check
+        // waits on that answer; what follows runs either way.
+        type ByName = extern "system" fn(Socket, *const u16, *const u16, *mut u32, *mut c_void, *mut u32, *mut c_void, *const c_void, *mut c_void) -> i32;
+        let by_name = host!("ws2_32.dll", "WSAConnectByNameW": ByName);
+        let literal = |connect: ByName| {
+            let s = dual_stack(1, 6);
+            let null = std::ptr::null_mut();
+            let (node, service) = (w("127.0.0.1"), w(&port.to_string()));
+            let given = connect(
+                s,
+                node.as_ptr(),
+                service.as_ptr(),
+                null,
+                null.cast(),
+                null,
+                null.cast(),
+                null.cast(),
+                null.cast(),
+            );
+            let error = last_error();
+            close(s);
+            (given, error)
+        };
+        let (given, error) = literal(by_name);
+        if given == 1 {
+            listener.accept().unwrap();
+            let (given, error) = literal(WSAConnectByNameW);
+            assert_eq!(given, 1, "error {error}");
+            listener.accept().unwrap();
+        } else {
+            eprintln!(
+                "skipping: the host's WSAConnectByNameW(\"127.0.0.1\") on an IPv6 socket returned {given}, last error {error}"
+            );
+        }
 
         // Forward lookups of other names fail before the host's.
         let mut result = std::ptr::null_mut();
@@ -1193,6 +1277,77 @@ mod tests {
             close_handle(connection);
         }
         close_handle(session);
+    }
+
+    /// A `SOCKET_ADDRESS_LIST` of one address.
+    #[repr(C)]
+    struct OneAddress {
+        count: i32,
+        item: SocketAddress,
+    }
+
+    /// `WSAConnectByList` and `GetAddrInfoExA` are in Windows' ws2_32 and not
+    /// in Wine's. A host without one makes the call fail, with a code the
+    /// function documents, and the process goes on (it used to end in a panic
+    /// that cannot unwind); a host with it gets the call as before. Which of
+    /// the two is decided by asking the host for the export, and what a
+    /// refusal of ours does first is the same either way. The line each
+    /// failure logs is not asserted: a test cannot hear it reliably while
+    /// other tests run (the log's call site caches whether anyone listens,
+    /// and a listener of one thread is missed now and then); it was heard
+    /// by a subscriber of this test in the runs that are in the report.
+    #[test]
+    fn a_function_the_host_lacks_fails_and_the_process_goes_on() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let socket = host!("ws2_32.dll", "socket": extern "system" fn(i32, i32, i32) -> Socket);
+        let close = host!("ws2_32.dll", "closesocket": extern "system" fn(Socket) -> i32);
+        let last_error = host!("ws2_32.dll", "WSAGetLastError": extern "system" fn() -> i32);
+        let has = |name: &str| crate::host::function("ws2_32.dll", name).is_some();
+        let null = std::ptr::null_mut::<c_void>();
+        let n = null.cast();
+        // By list: a list with an address off the machine is refused
+        // before the host is asked, so its lack is not in the way.
+        let away = v4(AWAY, 80);
+        let home = v4(HOME, port);
+        let by_list = |s: Socket, list: *const u8| WSAConnectByList(s, list, n, null, n, null, null, null);
+        let s = socket(2, 1, 6);
+        let list = OneAddress { count: 1, item: SocketAddress { addr: away.as_ptr(), len: 16 } };
+        assert_eq!(by_list(s, (&raw const list).cast()), 0);
+        assert_eq!(last_error(), WSAENETUNREACH);
+        let list = OneAddress { count: 1, item: SocketAddress { addr: home.as_ptr(), len: 16 } };
+        if has("WSAConnectByList") {
+            assert_eq!(by_list(s, (&raw const list).cast()), 1, "error {}", last_error());
+            listener.accept().unwrap();
+        } else {
+            assert_eq!(by_list(s, (&raw const list).cast()), 0);
+            assert_eq!(last_error(), WSAEOPNOTSUPP);
+            assert_eq!(by_list(s, std::ptr::null()), 0);
+            assert_eq!(last_error(), WSAEOPNOTSUPP);
+        }
+        close(s);
+
+        // The lookup: a name refused by ours is refused first, with the
+        // slot cleared; one that would reach the host fails or is served.
+        let lookup = |name: *const c_char, result: &mut *mut c_void| {
+            *result = std::ptr::dangling_mut();
+            GetAddrInfoExA(name, std::ptr::null(), 12, null, null, result, null, null, null, null.cast())
+        };
+        let mut result = null;
+        assert_eq!(lookup(c"blocked.invalid".as_ptr(), &mut result), WSAHOST_NOT_FOUND);
+        assert!(result.is_null());
+        if has("GetAddrInfoExA") {
+            assert_eq!(lookup(c"LocalHost".as_ptr(), &mut result), 0);
+            assert!(!result.is_null());
+            host!("ws2_32.dll", "FreeAddrInfoEx": extern "system" fn(*mut c_void))(result);
+        } else {
+            for name in [c"LocalHost", c"127.0.0.1"] {
+                assert_eq!(lookup(name.as_ptr(), &mut result), WSANO_RECOVERY, "{name:?}");
+                assert!(result.is_null());
+            }
+            assert_eq!(lookup(std::ptr::null(), &mut result), WSANO_RECOVERY);
+            assert!(result.is_null());
+        }
     }
 
     #[test]
@@ -1353,6 +1508,7 @@ mod tests {
         // Windows 10's winhttp.dll); the HLE supplies those itself, so skip
         // them only when the host really lacks them.
         const NEWER_WINDOWS_ONLY: &[&str] = &["WinHttpGetProxySettingsEx"];
+        let mut lacks = Vec::new();
         for e in m.exports.iter().filter(|e| !e.name.starts_with('#')) {
             let dll = if e.name.starts_with("WinHttp") {
                 "winhttp.dll"
@@ -1363,7 +1519,18 @@ mod tests {
             if !present && NEWER_WINDOWS_ONLY.contains(&e.name) {
                 continue;
             }
-            assert!(present, "{dll} lacks {}", e.name);
+            if !present {
+                lacks.push(format!("{dll} lacks {}", e.name));
+            }
+        }
+        // Wine's host may lack a function the HLE supplies (its ws2_32 has no
+        // `WSAConnectByList`): then there is nothing to name, and the check is
+        // the last one of this test, so everything above has run. On Windows
+        // every name must be there, which is what the check is for: a name the
+        // host does not have is a mistake in ours.
+        if !lacks.is_empty() {
+            assert!(victory_loader::on_wine(), "{}", lacks.join(", "));
+            eprintln!("skipping: {}", lacks.join(", "));
         }
     }
 }
