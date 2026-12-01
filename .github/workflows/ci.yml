@@ -77,16 +77,20 @@ jobs:
       - name: Asset policy
         run: cargo xtask policy
 
-      # What the cross build needs. Not tried on a runner yet; the packages are
-      # Ubuntu 24.04's. clang is the compiler cargo-xwin uses (it links it as
-      # clang-cl itself); lld is what the Linux build notes ask for. wine and wine64
-      # are the 64-bit Wine of Ubuntu's own archive (9.0 there, 11.22 on the
-      # laptop the numbers below come from): the test programs are 64-bit, so the
-      # 32-bit architecture is not added.
+      # What the cross build needs, from Ubuntu's own archive (the runner is Ubuntu
+      # 26.04). clang is the compiler cargo-xwin uses (it links it as clang-cl
+      # itself); lld is what the Linux build notes ask for. wine and wine64 are the
+      # archive's 64-bit Wine (10.0 on the runner, 11.22 on the laptop the numbers
+      # below come from): the test programs are 64-bit, so the 32-bit architecture
+      # is not added. The two gstreamer packages are what Wine's media reader opens
+      # a WAV file with: without recommends they were left out, and the hle test
+      # that reads one from a virtual drive failed on the runner alone (shown in a
+      # container made like the runner, with and without them).
       - name: Install clang, lld and wine
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang lld wine wine64
+          sudo apt-get install -y --no-install-recommends clang lld wine wine64 \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good
       # llvm-ar and llvm-lib come from rustup's llvm-tools component (installed
       # above), not from an apt package: llvm-lib is llvm-ar under another name, which
       # it reads from the name it was started as. They are put on the PATH here
