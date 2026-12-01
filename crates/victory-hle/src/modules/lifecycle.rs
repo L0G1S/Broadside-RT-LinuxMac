@@ -1507,8 +1507,34 @@ mod tests {
         assert!(!is_alt_enter(wm::WM_SYSKEYDOWN, VK_F4 as usize, alt));
     }
 
+    /// Whether the host makes a window at all, asked of the host itself
+    /// with the arguments the tests below give ours. Wine without a display
+    /// answers null and leaves the last error as it was (it logs "no driver
+    /// could be loaded" on its own channel), so the last error is cleared
+    /// first to show it. A host that does make one is held to every assertion
+    /// of the test; the probe window is destroyed at once. Prints the line.
+    fn host_makes_windows() -> bool {
+        use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+        let null = std::ptr::null_mut();
+        // SAFETY: plain calls with no parent and no class of ours; the window
+        // made is destroyed by this thread, which owns it.
+        unsafe {
+            SetLastError(0);
+            let hwnd = wm::CreateWindowExW(0, w!("STATIC"), w!("probe"), 0, 0, 0, 10, 10, null, null, null, std::ptr::null());
+            if !hwnd.is_null() {
+                wm::DestroyWindow(hwnd);
+                return true;
+            }
+            eprintln!("skipping: the host's CreateWindowExW gave null, last error {}", GetLastError());
+        }
+        false
+    }
+
     #[test]
     fn hooked_windows_still_reach_the_title_procedure() {
+        if !host_makes_windows() {
+            return;
+        }
         let null = std::ptr::null_mut();
         let hwnd = CreateWindowExW(
             0,
@@ -1560,6 +1586,9 @@ mod tests {
 
     #[test]
     fn the_keyboard_menu_never_reaches_the_title() {
+        if !host_makes_windows() {
+            return;
+        }
         let null = std::ptr::null_mut();
         let hwnd = CreateWindowExW(
             0,
