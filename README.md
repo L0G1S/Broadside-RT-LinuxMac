@@ -22,23 +22,25 @@ versions and what was not checked, is [docs/linux-proton.md](docs/linux-proton.m
 | PC and run | Frame rate | How it ended |
 |---|---|---|
 | RTX 4090, Arch, i9-14900KF: played for hours over two days, runs of 9 to 16 minutes measured | 25 to 28 fps headless in the prologue; about 20 in play at 1440p, with DLSS frame generation doubling what is shown | runs ended by `Xid 13` or `Xid 109` after 2 to 14 minutes until one setting was changed; a cutscene faulted (`Xid 31`) until another |
-| RTX 5070 Laptop (8 GB), Nobara, Series S profile, nine starts of up to ten minutes; DLSS and frame generation off but in run 9 | median 3.1, 7.7, 6.3, 7.7 and 7.7 fps (runs 1 to 4 and 6); run 9, DLSS and frame generation 2x: 5.3 rendered, 10.6 shown | ten minutes; `Xid 13` after 7 min 21 s; `Xid 109` after 8 min 26 s; ten minutes; no fault in runs 5 to 9 (run 6 ten minutes, run 9 closed after 5 min 14 s) |
+| RTX 5070 Laptop (8 GB), Nobara, Series S profile, nine starts of up to ten minutes; DLSS and frame generation loaded in runs 8 and 9 only | median 3.1, 7.7, 6.3, 7.7 and 7.7 fps (runs 1 to 4 and 6); run 9, with DLSS and frame generation 2x: 5.3 rendered and 10.6 shown (the summary tool reads 7.4 rendered for run 6) | ten minutes; `Xid 13` after 7 min 21 s; `Xid 109` after 8 min 26 s; ten minutes; no fault in runs 5 to 9 (run 6 ten minutes, run 9 closed after 5 min 14 s) |
 
 - On the 4090 PC, with `VK_NV_raw_access_chains` off there was no `Xid 13` or `109` in two runs of 16 minutes, six of
   9 to 10 and some hours of play, and with `no_descriptor_heap` four of four runs passed the cutscene; the launcher
   sets both. Single frames in the slow scenes took 100 to 400 ms, nearly all on the submitting thread asking the
   write watch what the title wrote, and in one run of four the rate fell to 0.2 fps for minutes.
-- On the laptop the card was full in all runs (7.76 of 8.15 GB), in the first four the long frames were pipelines
-  made for the first time, and the kernel logged a failed mapping of the card's memory 2 min 55 s before the first
-  fault and 3 min 32 s before the second, in neither of the other runs. The record says that four runs show no
-  cause. Runs 5 to 9 left no line of the card in the kernel's log. Run 6 (a newer build, a warm prefix, the laptop's
-  own panel: a playtest, not run 4 again) ran its ten minutes, but the rate fell to 2.6 to 3.8 fps in its last two
-  minutes. Run 9 had DLSS Super Resolution and 2x frame generation in the title under Proton on the laptop for the
-  first time: five minutes, 853 frames upscaled and none failed, the world rendered at 5.3 a second (run 6: 7.4) and
-  shown at 10.6; Streamline logged an error with every present (half the log's lines), and the preload that a first
-  start with frame generation runs took 9 min 46 s in run 8, with four children hung. The tester's eye: run 6 the best
-  picture so far; run 9 "a bit smoother" and "just barely unplayable", with pop-in. Two of the five ten-minute runs
-  ended in a card fault: one clean run does not make it stable.
+- On the laptop the card was full in each of the five ten-minute runs (7.76 of 8.15 GB); in the first four the long
+  frames were pipelines made for the first time, and the kernel logged a failed mapping of the card's memory 2 min 55
+  s before the first fault and 3 min 32 s before the second, in neither of the other runs. The record says that four
+  runs show no cause. Runs 5 to 9 left no line of the card in the kernel's log. Run 6 (a newer build, a warm prefix,
+  the laptop's own panel: a playtest, not run 4 again) ran its ten minutes, but the rate fell to 2.6 to 3.8 fps in its
+  last two minutes. Run 9 had DLSS Super Resolution and 2x frame generation in the title under Proton on the laptop
+  for the first time: five minutes, 853 frames upscaled and none failed, the world rendered at 5.3 a second (run 6:
+  7.4) and shown at 10.6; Streamline logged an error with every present (half the log's lines), and the preload that a
+  first start with frame generation runs took 9 min 46 s in run 8, with four children hung. By the layer's own counts
+  the card works 72 to 82 ms of a frame of 135 to 165 ms and stands idle for half or more of the long frames, in which
+  the lock on the title's memory is held three quarters of the time: neither side alone is the limit, and no cause is
+  shown. The tester's eye: run 6 the best picture so far; run 9 "a bit smoother" and "just barely unplayable", with
+  pop-in. Two of the five ten-minute runs ended in a card fault: one clean run does not make it stable.
 - The plan's own definition of stable (ten runs of 30 minutes and one of two hours without a device loss, on two PCs,
   and more) is not met: the soak script exists and has not been run with the real launcher and the title
   ([What "stable" means](docs/linux-macos-plan.md#what-stable-means), [docs/linux-proton.md](docs/linux-proton.md)).

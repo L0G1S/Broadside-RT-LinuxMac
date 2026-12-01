@@ -685,8 +685,8 @@ to 6x on an RTX 50; FSR 3 (2x) needs DLSS upscaling on and AMD's two DLLs, for
 which there is no Linux script yet. On Windows, Streamline's own count shows
 exactly 2, 4 and 6 frames for each one rendered (upstream's README). Under Proton: 2x
 worked in the title on an RTX 4090 (`setDynamicMFGParams failed` in
-Streamline's log changed nothing visible), and on the laptop's RTX 5070 for five
-minutes (853 presents with it on, 1,706 frames shown by it, status 0x0; the same
+Streamline's log changed nothing visible), and on the laptop's RTX 5070 in a run of
+five minutes (on for 161 s of it: 853 presents with it on, 1,706 frames shown by it, status 0x0; the same
 error once per present, 52 % of that log's lines); on an RTX 3080 with MFG Unlocker no
 frame was generated (`NGX create feature failed 0xbad00002`); FSR 3 and more
 than 2x were not tried. NVIDIA's Linux page lists frame generation and does not

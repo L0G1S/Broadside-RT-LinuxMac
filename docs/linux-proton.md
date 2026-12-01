@@ -1845,7 +1845,7 @@ ran out 14 s after the title came up; the window was asked to close then.
   median of the 668 is 1.7 s. The card's memory in use went from 45 MB to 5.7 GB
   (a 5 s sample at 3 min) and back to 1.3 to 1.9 GB; RAM available at least 16.7
   GB. The code makes 13 children at once on this PC (20 threads), and the main
-  session counted 13 by `ps`; the files I read do not count them.
+  session counted 13 by `ps`; no file of the run counts them.
 - **Four hung.** `warm-bad.txt` has four lines, each "hung for 180 s": a child
   that printed nothing for 180 s was killed by the parent (`warm.rs`). None of the
   four ever finished (not in `warm-done.txt`, not in `warm-times.txt`); two are
@@ -1856,9 +1856,10 @@ ran out 14 s after the title came up; the window was asked to close then.
   state. Killing four children that held a device left no line of the card in the
   kernel's log. The owner has asked for these hangs to be investigated next.
 - **What happened after the last child's file** (01:01:12) and before the
-  title (01:03:58), 2 min 46 s, is not in a file I have: the preload's own lines
+  title (01:03:58), 2 min 46 s, is not in a file of the run: the preload's own lines
   go to its window, not to a log. The card held 1.1 to 1.4 GB through most of it.
-- **The title came up at 09:03:58 and Streamline loaded.** Lines: DLSS Super
+- **The title came up at 01:03:58 (09:03:58 by the log's clock, which is UTC)
+  and Streamline loaded.** Lines: DLSS Super
   Resolution, Frame Generation, Reflex and the latency markers supported; `Streamline
   loaded ... sdk="2.14.16" ... dlss=true framegen=true mode="performance"`; Super
   Resolution and Frame Generation loaded (NGX 310.9.16); Reflex options set,
@@ -1893,7 +1894,7 @@ every step at 0 ms, status 0.
 (Five minutes, not ten, and about half of it was the world. The record's method
 taken literally, 34 lines from 60 s after the first with 500 draws or more, gives
 9.6 (3.3 to 806.2): 15 of those 34 lines are menus and loads of under 500 draws
-that read 45 to 806 a second, so I give the 19 lines of 500 draws or more. The
+that read 45 to 806 a second, so the row gives the 19 lines of 500 draws or more. The
 tool reads 5.3 (26 samples, 190.7 ms a frame, 13 over 200 ms, none with a
 pipeline being made). The rate is that of the title's own frames; frame
 generation shows two frames for each. Run 6's figure for the same measure is
@@ -1978,14 +1979,18 @@ or more (run 6: 96 lines; run 9: 28):
 |---|---|---|
 | the frame, ms | 135.1 | 164.8 |
 | preparing, ms (of it copies, ms; textures, ms) | 98.5 (37.3; 7.7) | 87.9 (38.0; 8.9) |
-| on the GPU, ms | 2.8 | 3.6 |
+| waiting for the card in submissions (the line's "on the GPU"), ms | 2.8 | 3.6 |
 | copying back, ms | 20.2 | 15.1 |
 | what is left of the frame after those three, ms | 9.6 (7 %) | 32.5 (20 %) |
 | textures waiting | 16,785 | 14,402 |
 
-The line's three parts are all equal or smaller in run 9, and the frame is 30 ms
-longer: if the three add up with the rest, **23 ms of run 9's frame is not
-attributed by the line, and the log does not name it** (run 6's is 9.6 ms).
+Preparing and copying back are smaller in run 9 and the wait is 0.8 ms longer,
+and the frame is 30 ms longer: **what the line does not attribute is 32.5 ms of
+run 9's frame against 9.6 ms of run 6's, 23 ms more, and the log does not name
+it.** The line's "on the GPU" is not the card's work: by the code it is the time
+submissions stood waiting for the card after they were prepared (`SUBMISSION_US`
+in `host.rs`). The card's own time is the card meter's, below, and it is much
+larger.
 
 Second, the `long frame` lines summed over all of them (run 6: 738 lines, 205.9 s
 of those frames' own time; run 9: 353 lines, 84.0 s), each part as seconds and as
@@ -2012,18 +2017,24 @@ a share of that time:
   met a change under the lock: 1,581 of them waited 30.6 s in run 9, where run 6's
   42 waited 1.6 s. The log does not say whether that has to do with DLSS and
   frame generation (Streamline's proxy chain), the length, the scene or the prefix.
-- **The card's share.** In the long frames the card had nothing of ours queued
-  for 52 % (run 6) and 65 % (run 9) of their time, and the submitting thread waited
-  for it 7 % and 9 %. The card meter (its time in the title's lists, per frame)
-  is 82.5 ms at the median in run 6 and 72.3 in run 9, against frames of 135 and
-  165 ms: busy for a half to two fifths of a frame, and for less of a long one.
-  What follows, and no more: the card is not what holds the frame; in run 9 its
-  time per frame was 10 ms shorter and the frame 30 ms longer, so less card work did
-  not bring the frame down. DLSS's upscaling and frame generation add card
-  work whose size the log does not give. Frame generation shows twice the frames
-  and cannot raise the rate of the rendered ones, which the submitting thread, the
-  lock and the waits above hold; Super Resolution at 960x540 shortens the card's
-  work and not those.
+- **The card's share.** The card meter (two timestamps a list, summed per frame
+  over the title's lists and our present copies; its lines of 100 lists or more,
+  450 in run 6 and 132 in run 9) gives the card's own work as **82.5 ms a frame
+  at the median in run 6 and 72.3 ms in run 9**, against frames of 135 and 165
+  ms: about three fifths and two fifths of a frame (medians of different sets of
+  lines, so no finer than that). In the long frames the card had nothing of ours
+  queued for 52 % (run 6) and 65 % (run 9) of their time, and the submitting
+  thread waited for it 7 % and 9 %. What follows, and no more: the card is not
+  busy all the time, so it is not the frame's only limit; and it is not a small
+  part either, since 72 to 82 ms of card work a frame would by itself allow no
+  more than 12 to 14 frames a second, whatever the threads do. In run 9 the
+  card's time per frame was 10 ms shorter and the frame 30 ms longer, so less
+  card work did not bring the frame down. DLSS's upscaling and frame generation
+  add card work whose size the log does not give. Frame generation shows twice
+  the frames and does not raise the rate of the rendered ones. What the card's
+  72 to 82 ms go to is not in these logs: the meter gives the title's lists as
+  one sum, and the run that names the title's commands (`VICTORY_GPU_TIMING`)
+  changes the frame and was not made. The card's memory was full in both runs.
 
 ### Issues
 
@@ -2036,9 +2047,8 @@ proposed here.
    nothing and the title said it only about Reflex. `--amd` already takes these
    rows out of the settings file (see "Launcher checks, downloads and soak").
    Next: one decision, say it or take the rows out, and a dry run that prints
-   the conflict. (F1 saves
-   a row in a running title, as in runs 7 and 9; it takes effect at the next
-   start.)
+   the conflict. (F1 saves a row in a running title, as in runs 7 and 9; it
+   takes effect at the next start.)
 2. **A play start with frame generation on starts a preload at full width,
    unbounded**, at the first start of each victory.exe by its bytes in each
    prefix. Run 8: 9 min 46 s, 13 children, the card at 5.7 GB. Whether
@@ -2052,8 +2062,9 @@ proposed here.
    over 10 s, 2 over 60 s, so slow and hung are different, and 180 s without
    output is the parent's rule; ending the children left no line of the card in the
    kernel's log. Next: the four alone with one child and the child's own log
-   (`VICTORY_WARM_CHILD_LOGS=1`; the recipe for one child in "Test programs under
-   Wine, a copy of the runner, the warm's logs", where `--tool` drops `--set`), with the card's samples, on the owner's word.
+   (`VICTORY_WARM_CHILD_LOGS=1`; the recipe for one child is in "Test programs
+   under Wine, a copy of the runner, the warm's logs", where `--tool` drops
+   `--set`), with the card's samples, on the owner's word.
 4. **The launcher's time limit counts from the start, preload included.** Run 8's
    ten minutes ran out 14 s after the title came up. Next: say whether `--minutes`
    is for the title; run 9 used 12 and had no preload, so it does not test it.
@@ -2095,6 +2106,14 @@ proposed here.
     own artefacts at a 190 ms gap (381 Streamline timer warnings): **the log does
     not settle which**, and no line says a draw was shown with a stand-in. By the
     counts textures are likelier than pipelines.
+
+13. **The card's own time is 72 to 82 ms a frame at the median**, at the Series
+    S profile on a full 8 GB card (the card meter, above), and it was 10 ms less
+    with DLSS at 960x540, under the differences listed above. By itself that
+    allows 12 to 14 frames a second. Not shown: what on the card takes it. Next:
+    one timing run in a slow scene (`VICTORY_GPU_TIMING`, which names the title's
+    commands and changes the frame), and the same scene with less in the card's
+    memory.
 
 ### Not shown
 
