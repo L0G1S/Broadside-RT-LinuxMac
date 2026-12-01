@@ -2428,6 +2428,20 @@ mod tests {
             panic!("restart returned: {}", menu.note);
         }
 
+        // The restart starts the launcher script with Windows PowerShell. The stub in a Wine
+        // prefix starts, prints nothing and exits 0: the script would never write its result and
+        // this test would wait the full 30 s below. A real one is asked for a sum. Before the
+        // folders below, whose names the host's locale may not hold.
+        let powershell_answers = crate::streamline::windows_powershell().is_some_and(|ps| {
+            std::process::Command::new(ps)
+                .args(["-NoProfile", "-NonInteractive", "-Command", "[string](20 + 22)"])
+                .output()
+                .is_ok_and(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "42")
+        });
+        if !powershell_answers {
+            eprintln!("skipping: Windows PowerShell is not there or does not answer, and the restart starts the launcher with it");
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
         let original = tmp.path().join("Launcher 雪");
         let game_dir = tmp.path().join("Game directory");
