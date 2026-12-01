@@ -1125,9 +1125,10 @@ in a test, and none changes the layer's own code.
    order forced by a patch fails every time before the fix and cannot happen
    after; a stress of 20,000 rounds had 894 bad rounds before and 0 after; 60
    whole-program runs of the unchanged program showed none by chance. The three
-   heap tests together, 150 runs each: the unchanged program failed once (run
-   110, an assertion in `audio.rs`), the fixed one never. One failure in 150 is
-   a thin count and is said to be one.
+   heap tests together, in two series of 200 and of 150 runs for each program:
+   the unchanged program failed once in 350 (an assertion in `audio.rs`), the
+   fixed one never in 350. One failure in 350 is a thin count and is said to be
+   one; the forced order is the evidence.
 
 How many tests of this program fail under Wine here is not fixed: 7 to 10 in a
 run on the laptop, seven in every run, and
