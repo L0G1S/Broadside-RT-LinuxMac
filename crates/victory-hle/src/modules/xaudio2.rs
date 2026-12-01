@@ -596,8 +596,8 @@ mod tests {
         }
     }
 
-    /// The host's XAudio2 refuses an XMA2 voice; ours makes one, takes a
-    /// buffer for it and destroys it. Skipped without an audio device.
+    /// The host's XAudio2 refuses an XMA2 voice (Wine's may take it); ours makes
+    /// one, takes a buffer for it and destroys it. Skipped without an audio device.
     #[test]
     fn xma2_voices_play_through_the_host() {
         // The host's mastering voice below succeeds without a sound device (it opens
@@ -630,7 +630,17 @@ mod tests {
         // SAFETY: the host's own `CreateSourceVoice`, behind ours.
         let host: CreateSource = unsafe { original(engine, ENGINE_METHODS, CREATE_SOURCE_VOICE) };
         let mut voice = null;
-        assert!(host(engine, &mut voice, (&raw const format).cast(), 0, 2.0, null, null, null) < 0, "the host takes XMA2");
+        // Windows' XAudio2 refuses the format, and that refusal is why ours decodes it, so
+        // it is asserted where the host is Windows'. Wine's is not asked: 10.0 faults inside
+        // the call, and 11.22 takes the format and then faults in a thread of its own
+        // while the program ends (the voice destroyed at once, or not), so the program
+        // hangs in Wine's debugger. Ours turns the format into PCM before the host sees
+        // it, so nothing below depends on the answer.
+        if victory_loader::on_wine() {
+            eprintln!("note: Wine's XAudio2 is not asked to take XMA2, only ours");
+        } else {
+            assert!(host(engine, &mut voice, (&raw const format).cast(), 0, 2.0, null, null, null) < 0, "the host takes XMA2");
+        }
         // SAFETY: slot 5 of our engine is ours.
         let ours: CreateSource = unsafe { std::mem::transmute(*table(engine).add(CREATE_SOURCE_VOICE)) };
         let hr = ours(engine, &mut voice, (&raw const format).cast(), 0x0400, 2.0, null, null, null);

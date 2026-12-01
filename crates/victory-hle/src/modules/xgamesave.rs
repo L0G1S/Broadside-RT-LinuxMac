@@ -1328,8 +1328,20 @@ mod tests {
         for i in 0..1023 {
             std::fs::hard_link(&old_b, links.path().join(i.to_string())).expect(NTFS);
         }
-        let full = std::fs::hard_link(&old_b, links.path().join("full")).expect_err(NTFS);
-        assert_eq!(full.kind(), std::io::ErrorKind::TooManyLinks, "{NTFS}");
+        // The precondition is the volume's limit, so it is asked of the volume: one more name
+        // for the blob. That is plain `std::fs` on the file `update` has already written
+        // (and asserted above), so nothing of ours can make it say no. Where it succeeds
+        // (ext4 under Wine allows tens of thousands) the code's copy is never reached and
+        // the test says so; where it fails it must be the limit's error and no other, and
+        // the 1023 before it must succeed as they did.
+        let full = match std::fs::hard_link(&old_b, links.path().join("full")) {
+            Ok(()) => {
+                eprintln!("skipping: the temp folder's file system allows more than 1024 links to a file");
+                return;
+            }
+            Err(e) => e,
+        };
+        assert_eq!(full.kind(), std::io::ErrorKind::TooManyLinks, "{NTFS}: {full}");
 
         assert_eq!(update(root, "two", &[("a", Some("new a"))]), S_OK);
 

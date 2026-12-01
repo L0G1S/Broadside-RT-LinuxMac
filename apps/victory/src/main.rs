@@ -1037,10 +1037,29 @@ mod tests {
         assert!(lines.is_empty());
     }
 
-    /// Real Windows is not Wine, so the Direct3D 12 check still runs here.
+    /// Whether the file starts with the mark Wine puts in the DLLs it ships (the
+    /// text sits after the DOS stub, at offset 0x40, in Wine's own `ntdll.dll`
+    /// and `d3d12.dll` of a prefix: looked at in a Wine 11.22 prefix). Windows'
+    /// own files do not have it. A sign of Wine that does not ask `ntdll` for
+    /// `wine_get_version`, which is all `on_wine` asks.
+    fn wine_marked(path: &std::path::Path) -> bool {
+        use std::io::Read;
+        let mut head = [0u8; 128];
+        let Ok(mut file) = std::fs::File::open(path) else { return false };
+        let read = file.read(&mut head).unwrap_or(0);
+        [&b"Wine builtin DLL"[..], &b"Wine placeholder DLL"[..]]
+            .iter()
+            .any(|mark| head[..read].windows(mark.len()).any(|w| w == *mark))
+    }
+
+    /// `on_wine` says Wine where the system's own `ntdll.dll` is Wine's, and
+    /// Windows where it is not. It used to assert `!on_wine()`, which only
+    /// holds on Windows and so could not run under Wine; this holds on both,
+    /// and under Wine it also shows that the detection finds Wine.
     #[test]
-    fn windows_is_not_wine() {
-        assert!(!super::on_wine());
+    fn on_wine_agrees_with_the_systems_own_ntdll() {
+        let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        assert_eq!(super::on_wine(), wine_marked(&system.join("ntdll.dll")));
     }
 
     /// A D3D12Core.dll's VS_FIXEDFILEINFO: signature, structure version, then
@@ -1115,8 +1134,16 @@ mod tests {
         // without Microsoft's name, Microsoft's name in another numbering, and
         // no version resource do not.
         let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
-        let own = std::fs::read(system.join("d3d12.dll")).unwrap();
-        assert_eq!(super::windows_d3d12_version(&own).map(|v| v[0]), Some(10));
+        // Wine's `d3d12.dll` is its own, built without a version resource (looked at:
+        // no resource section at all in Wine 11.22's), and says so in its first
+        // bytes; the file of a Windows PC, or a native one a prefix was given, does not.
+        // Only that one assertion needs Windows' file: the rest holds everywhere.
+        if wine_marked(&system.join("d3d12.dll")) {
+            eprintln!("skipping: System32's d3d12.dll is Wine's own, with no Windows version to read; the rest of this test runs");
+        } else {
+            let own = std::fs::read(system.join("d3d12.dll")).unwrap();
+            assert_eq!(super::windows_d3d12_version(&own).map(|v| v[0]), Some(10));
+        }
         let fixed = |v: [u32; 4]| -> Vec<u8> {
             let mut b = vec![0u8; 40];
             for w in [0xFEEF_04BD_u32, 0x0001_0000, (v[0] << 16) | v[1], (v[2] << 16) | v[3]] {
