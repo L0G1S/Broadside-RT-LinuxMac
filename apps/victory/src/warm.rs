@@ -1345,7 +1345,19 @@ fn parse_line(line: &str) -> Option<(usize, f64, Option<String>, bool)> {
     }
 }
 
-/// The log file a child of the warm is given under Wine, in place of the parent's.
+/// `VICTORY_WARM_CHILD_LOGS=1` (default: off, which changes nothing, under Wine too): the processes
+/// of the warm write their log to files of their own instead of the parent's ([`child_log`]).
+/// Only under Wine, whose append is two steps and tears the lines of processes that append to one
+/// file at once; on Windows an append is one step, nothing tears, so the switch does nothing there
+/// and is not needed. Exactly `1` turns it on, as the other switches of this program. Read once;
+/// asked in the parent only (a child never takes a file for a child).
+fn child_logs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WARM_CHILD_LOGS").is_some_and(|v| v == "1"))
+}
+
+/// The log file a child of the warm is given, in place of the parent's, with
+/// `VICTORY_WARM_CHILD_LOGS=1` ([`child_logs_on`]) under Wine.
 ///
 /// Children inherit `VICTORY_LOG_FILE` and each opens it for append, as the parent does. Windows
 /// moves to the end and writes as one step. Wine does it in two (it asks the file's size, then
@@ -1356,7 +1368,7 @@ fn parse_line(line: &str) -> Option<(usize, f64, Option<String>, bool)> {
 /// allow, and the title's process starts no children. So it is the children that move: each one
 /// writes to `warm-<the parent's log name>-<n>.log` beside the parent's log, and the parent says so
 /// in one line of its own (see [`ChildLog::take`]). Nothing in the way a line takes changes, and
-/// with no children (every other run) nothing here runs.
+/// with no children, without the switch or off Wine (every other run) nothing here runs.
 ///
 /// `n` is a slot: a child holds the lowest free one while it lives ([`Slots`]), so at most as
 /// many files as processes at once, each with one writer at a time, and a later child appends to
@@ -1398,20 +1410,21 @@ impl Slots {
 
 static SLOTS: Slots = Slots(Mutex::new(Vec::new()));
 
-/// A child's log file under Wine, held while the child lives (dropped: its slot is free).
+/// A child's log file (the switch, under Wine), held while the child lives (dropped: its slot is free).
 struct ChildLog {
     slot: usize,
     path: PathBuf,
 }
 
 impl ChildLog {
-    /// The file for a child about to start: `None` on Windows, and where the run has no log file
-    /// (`VICTORY_LOG_FILE` unset or empty), where the child is started as it always was. The first
+    /// The file for a child about to start: `None` without `VICTORY_WARM_CHILD_LOGS=1`, on Windows
+    /// and where the run has no log file (`VICTORY_LOG_FILE` unset or empty), where the child is
+    /// started as it always was and nothing else here runs (no slot, no line, no tidy-up). The first
     /// time, the parent's log gets one line that says where the children's are, and the files
     /// of logs that `play` has deleted since are removed. Called on the thread that starts the
     /// child, a worker of the warm; it takes a lock of the slots for the length of a push.
     fn take() -> Option<ChildLog> {
-        if !crate::on_wine() {
+        if !child_logs_on() || !crate::on_wine() {
             return None;
         }
         let parent = PathBuf::from(std::env::var_os("VICTORY_LOG_FILE").filter(|p| !p.is_empty())?);
@@ -1443,7 +1456,7 @@ fn tell_where(parent: &Path) {
         }
     }
     let line = format!(
-        "[warm] under Wine the processes of the warm log to files of their own, {} (the number is the slot of a process; a later one appends to the file of an earlier): their lines are not in this file\n",
+        "[warm] VICTORY_WARM_CHILD_LOGS=1 under Wine: the processes of the warm log to files of their own, {} (the number is the slot of a process; a later one appends to the file of an earlier): their lines are not in this file\n",
         child_log(parent, 0).display()
     );
     print!("{line}");
@@ -3056,51 +3069,67 @@ bb 2500
         let mut lines = text.lines();
         assert_eq!(lines.next(), Some("# header"));
         let said = lines.next().unwrap();
-        assert!(said.starts_with("[warm] under Wine") && said.contains(&*child_log(&now, 0).to_string_lossy()), "{said}");
+        assert!(said.starts_with("[warm] VICTORY_WARM_CHILD_LOGS=1 under Wine") && said.contains(&*child_log(&now, 0).to_string_lossy()), "{said}");
         assert_eq!(lines.next(), None);
     }
 
-    /// Not a test on its own: what `children_get_a_log_of_their_own_under_wine_only` has a process
-    /// of its own do, so that the log file named in its environment is the test's and no
-    /// other's.
+    /// Not a test on its own: what `children_get_a_log_of_their_own_under_wine_with_the_switch_only`
+    /// has a process of its own do (the switch is read once, so each case needs a process), so that
+    /// the log file named in its environment is the test's and no other's. `WARM_TEST_EXPECT` is
+    /// `files` (the process was given `VICTORY_WARM_CHILD_LOGS=1`) or `none` (it was not).
     #[test]
     fn stand_in_parent() {
         let Some(want) = std::env::var("WARM_TEST_PARENT").ok() else { return };
+        let expect = std::env::var("WARM_TEST_EXPECT").unwrap();
+        let dir = Path::new(&want).parent().unwrap().to_owned();
         let (first, second) = (ChildLog::take(), ChildLog::take());
-        if crate::on_wine() {
+        if expect == "files" && crate::on_wine() {
             let (first, second) = (first.unwrap(), second.unwrap());
             assert_eq!(first.path, child_log(Path::new(&want), 0));
             assert_eq!(second.path, child_log(Path::new(&want), 1));
             // the line that says where is in the parent's file, once
             let text = std::fs::read_to_string(&want).unwrap();
-            assert_eq!(text.matches("[warm] under Wine").count(), 1, "{text}");
+            assert_eq!(text.matches("[warm] VICTORY_WARM_CHILD_LOGS=1 under Wine").count(), 1, "{text}");
             drop(first);
             assert_eq!(ChildLog::take().unwrap().path, child_log(Path::new(&want), 0));
         } else {
-            // Windows: the children get the parent's log as before, and the file is not touched
+            // without the switch (under Wine too), or on Windows (with it or without): the children
+            // get the parent's log as before, the parent's file is not touched, no slot is taken
+            // and the folder is not tidied
             assert!(first.is_none() && second.is_none());
             assert_eq!(std::fs::read_to_string(&want).unwrap(), "# header\n");
+            assert_eq!(std::fs::read_to_string(dir.join("warm-victory-nvidia-play-1-2-3.log")).unwrap(), "left behind");
+            assert_eq!(lock(&SLOTS.0).len(), 0);
         }
     }
 
     /// `ChildLog::take`, as the warm's two places that start a child call it, in a process whose
-    /// environment names a log file: slots 0 and 1 under Wine, none on Windows.
+    /// environment names a log file: slots 0 and 1 under Wine with `VICTORY_WARM_CHILD_LOGS=1`; with
+    /// the switch left out, under Wine too, and on Windows either way, none and nothing touched.
     #[test]
-    fn children_get_a_log_of_their_own_under_wine_only() {
+    fn children_get_a_log_of_their_own_under_wine_with_the_switch_only() {
         if std::env::var_os("WARM_TEST_PARENT").is_some() {
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join(format!("{}20261130-120000-1.log", crate::play::LOG_PREFIX));
-        std::fs::write(&log, "# header\n").unwrap();
-        let mut run = Command::new(std::env::current_exe().unwrap());
-        run.args(["--exact", "warm::tests::stand_in_parent", "--test-threads=1"]).current_dir(dir.path());
-        for (name, _) in std::env::vars_os() {
-            if name.to_string_lossy().starts_with("VICTORY_") {
-                run.env_remove(name);
+        for (switch, expect) in [(Some("1"), "files"), (None, "none"), (Some("0"), "none")] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join(format!("{}20261130-120000-1.log", crate::play::LOG_PREFIX));
+            std::fs::write(&log, "# header\n").unwrap();
+            // a file of a log that is gone: the tidy-up would take it, so it shows whether it ran
+            std::fs::write(dir.path().join("warm-victory-nvidia-play-1-2-3.log"), "left behind").unwrap();
+            let mut run = Command::new(std::env::current_exe().unwrap());
+            run.args(["--exact", "warm::tests::stand_in_parent", "--test-threads=1"]).current_dir(dir.path());
+            for (name, _) in std::env::vars_os() {
+                if name.to_string_lossy().starts_with("VICTORY_") {
+                    run.env_remove(name);
+                }
             }
+            run.env("WARM_TEST_PARENT", &log).env("WARM_TEST_EXPECT", expect).env("VICTORY_LOG_FILE", &log);
+            if let Some(value) = switch {
+                run.env("VICTORY_WARM_CHILD_LOGS", value);
+            }
+            let out = run.output().unwrap();
+            assert!(out.status.success(), "{switch:?}: {}", String::from_utf8_lossy(&out.stdout));
         }
-        let out = run.env("WARM_TEST_PARENT", &log).env("VICTORY_LOG_FILE", &log).output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
     }
 }

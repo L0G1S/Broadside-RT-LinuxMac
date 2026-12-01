@@ -183,6 +183,18 @@ total at once:
    precompile's own process beside the warm's. Its count is tested as a
    function; what it does to a real precompile has not been run yet.
 
+   `VICTORY_WARM_CHILD_LOGS=1` (off by default; only under Wine) gives
+   each of the warm's processes a log file of its own, `warm-<the log's
+   name>-<n>.log` beside the parent's, where without it they all append
+   to the parent's log. Wine's append is two steps, so lines of processes
+   that append at once overwrite each other; Windows appends in one step
+   and needs nothing, so the switch does nothing there. The parent's log
+   says where the files are in one line, and the first time the files of
+   logs that `play` has pruned since are removed. The way a line takes to
+   a log is not changed. Tested with stand-in processes under Wine (every
+   line whole, and lines lost when the children share one file); not
+   yet run in a real warm.
+
 Offline and run time share the code that decides what is stored: a
 translation goes through `shader_cache::looked_up`, the function behind
 `host_shader` (the run) and `precompile` (the tool), and a pipeline
