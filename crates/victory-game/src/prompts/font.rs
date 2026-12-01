@@ -285,6 +285,9 @@ mod tests {
             }
         }
         if !lacking.is_empty() {
+            // Windows' own two faces have every one of them: a glyph missing
+            // there is a fault in the lookup, and fails as it did.
+            assert!(victory_loader::on_wine(), "no glyph for {lacking:?}");
             eprintln!(
                 "skipping: the host's Segoe UI and Segoe UI Symbol have no glyph for {lacking:?}"
             );
