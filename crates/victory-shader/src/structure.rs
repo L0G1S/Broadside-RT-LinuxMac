@@ -52,6 +52,16 @@ pub enum Atom {
     Constant(u64),
 }
 
+/// An if-then-else [`Bools::ite`] has taken apart at `variable`: its low half is
+/// being worked out or is in `low_result`, its high half comes after.
+#[derive(Debug, Clone)]
+struct Branch {
+    key: (Bool, Bool, Bool),
+    variable: u32,
+    high: (Bool, Bool, Bool),
+    low_result: Option<Bool>,
+}
+
 /// Reduced ordered binary decision diagrams over [`Atom`]s.
 #[derive(Debug, Clone)]
 pub struct Bools {
@@ -63,6 +73,9 @@ pub struct Bools {
     newest: Vec<u32>,
     unique: Map<(u32, Bool, Bool), Bool>,
     memo: Computed,
+    /// The branches [`Bools::ite`] has yet to finish while it runs; empty between its
+    /// calls, its memory kept for the next.
+    pending: Vec<Branch>,
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
@@ -257,8 +270,16 @@ struct Computed {
 
 impl Computed {
     const FREE: u32 = u32::MAX;
-    /// Slots past which the table no longer grows (32 MiB).
-    const MOST: usize = 1 << 21;
+    /// Slots past which the table no longer grows (8 MiB).
+    ///
+    /// It was 2^21 (32 MiB). A table of that size does not lie in the processor's
+    /// cache, and a result read from it there costs more than working out again one
+    /// that was pushed out: 3,000 of the title's containers translate in 26.35 s with
+    /// this cap against 28.28 s with the old one (one thread of a Ryzen AI 9 365,
+    /// 2026-12-01, the same bytes out), and none of them more than 7 ms slower. At
+    /// 2^18 the heaviest goes from 708 ms to 894. A result pushed out changes no
+    /// node (see the type's own lines), so the cap is a matter of time alone.
+    const MOST: usize = 1 << 19;
 
     fn at(&self, f: Bool, g: Bool, h: Bool) -> usize {
         let x = u64::from(f.0).wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -320,6 +341,7 @@ impl Bools {
             newest: vec![0, 0],
             unique: Map::default(),
             memo: Computed::default(),
+            pending: Vec::new(),
             atoms: Vec::new(),
             born: Vec::new(),
             ids: Map::default(),
@@ -354,6 +376,7 @@ impl Bools {
     /// a [`Structured`] is read, never added to.
     fn settle(&mut self) {
         self.memo = Computed::default();
+        self.pending = Vec::new();
         self.counted = Set::default();
         self.seen = Vec::new();
         self.sized = (Bool::FALSE, Vec::new());
@@ -520,25 +543,48 @@ impl Bools {
         self.memo.get(f, g, h)
     }
 
+    /// One form for the if-then-elses that are the same function written differently:
+    /// `ite(f, f, h)` is `ite(f, true, h)`, `ite(f, g, f)` is `ite(f, g, false)`, and the
+    /// two operands of an "and" or an "or" go lower node first. [`Bools::ite`] asks its
+    /// table of results in this form only, so `a and b` finds what `b and a` left there,
+    /// and `a and a` is known without a lookup.
+    ///
+    /// No node is made that was not made before, and none is made earlier or later:
+    /// the walk under a form visits the same cofactors in the same order, and where the
+    /// form ends a walk early its result is a node that is there already, as every
+    /// node under it is.
+    #[inline]
+    fn standard(f: Bool, mut g: Bool, mut h: Bool) -> (Bool, Bool, Bool) {
+        if f == g {
+            g = Bool::TRUE;
+        }
+        if f == h {
+            h = Bool::FALSE;
+        }
+        if h == Bool::FALSE && g.0 < f.0 {
+            (g, f, h)
+        } else if g == Bool::TRUE && h.0 < f.0 {
+            (h, g, f)
+        } else {
+            (f, g, h)
+        }
+    }
+
     /// Evaluates an if-then-else without making native recursion proportional
     /// to the ordered decision diagram's depth. Adapted from ghptc's
     /// trustno1-coder/VIctory-NVIDIA#1103, commit 1a35cb3.
     fn ite(&mut self, mut f: Bool, mut g: Bool, mut h: Bool) -> Bool {
-        struct Branch {
-            key: (Bool, Bool, Bool),
-            variable: u32,
-            high: (Bool, Bool, Bool),
-            low_result: Option<Bool>,
-        }
-
         // Out of nodes: the caller fails once it sees `overflow`, whatever comes out of
         // here, so nothing more is worked out. (One program went on for 10 billion cycles
         // past that point, the slowest of the title's set.)
         if self.overflow {
             return Bool::FALSE;
         }
-        let mut pending: Vec<Branch> = Vec::new();
+        // (the stack of the last call, empty: a new one for every call was grown from
+        // nothing each time, 8.4 million times over 3,000 of the title's containers)
+        let mut pending = std::mem::take(&mut self.pending);
         'descend: loop {
+            (f, g, h) = Self::standard(f, g, h);
             let Some(mut result) = self.known_ite(f, g, h) else {
                 let top = |b: Bool| self.nodes[b.0 as usize].0;
                 let variable = top(f).min(top(g)).min(top(h));
@@ -566,6 +612,7 @@ impl Bools {
                     continue 'descend;
                 }
             }
+            self.pending = pending;
             return result;
         }
     }
