@@ -128,13 +128,16 @@ fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<b
     let full = vec![u64::MAX; words];
     let mut pdom: Vec<Vec<u64>> = (0..n).map(|b| if succ[b].is_empty() { let mut v = vec![0; words]; v[b / 64] |= 1 << (b % 64); v } else { full.clone() }).collect();
     let mut changed = true;
+    // (one row to work in, kept over the rounds: a new one for each block of each round
+    // was 6 % of a translation's allocations by a counting allocator)
+    let mut v = vec![0u64; words];
     while changed {
         changed = false;
         for b in (0..n).rev() {
             if succ[b].is_empty() {
                 continue;
             }
-            let mut v = full.clone();
+            v.copy_from_slice(&full);
             for &t in &succ[b] {
                 for w in 0..words {
                     v[w] &= pdom[t][w];
@@ -142,7 +145,7 @@ fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<b
             }
             v[b / 64] |= 1 << (b % 64);
             if v != pdom[b] {
-                pdom[b] = v;
+                pdom[b].copy_from_slice(&v);
                 changed = true;
             }
         }
