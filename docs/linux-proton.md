@@ -2126,3 +2126,46 @@ and frame generation on the card; any comparison with Windows; the Series X
 profile, ray tracing, FSR 3 frame generation, another card or distribution; a
 longer run with DLSS on. The one clean ten-minute run and the one clean
 five-minute run do not make the title stable here.
+
+## The translator's time and the heap under Wine, without a card (2026-12-01)
+
+A session on the branch `perf/top-5-fixes` (from `main` at `8474415`): the
+development laptop (Ryzen AI 9 365, four Zen 5 and six Zen 5c cores, Linux
+7.3.4), Wine 11.22, no card, no title, no Proton. `perf` is refused on this PC
+(`perf_event_paranoid`, issue #122), so the profiles are samples taken with
+gdb. The plan and what came of each item are in `WORKPLAN.md`.
+
+**How it was measured.** A harness kept outside the tree calls
+`victory_shader::emit::translate` on every n-th container of a pipeline book a
+run wrote (19,738 containers), with `VICTORY_EARLY_DEPTH=1`, and prints a digest
+of all outputs. The digest was the same before and after every change below.
+One thread is pinned to a Zen 5 core: the 5c cores are a third slower and the
+scheduler picks either.
+
+| What | Before | After |
+|---|---|---|
+| 3,000 containers, one thread, native Linux | 28.8 s | 26.2 s |
+| allocations and reallocations a container | 51,884 and 10,687 | 45,692 and 9,912 |
+| 1,600 containers, 16 threads, Windows build under Wine, switch unset | 7.33 and 6.94 s (117 and 110 s of CPU) | 6.18 and 6.47 s (98 and 103 s) |
+| the same with `VICTORY_HEAP=stripes` | (no such switch) | 2.92 and 2.92 s (46 s) |
+| 1,600 containers, 16 threads, native Linux | 3.03 s (48 s of CPU) | not run again |
+
+- **Where a translation's time is.** 53 % of the samples are in the structure
+  pass. The slowest 5 % of the containers take 71 % of the time, and compute
+  programs 73 %. Over the 3,000 containers `Bools::ite` is called 8.35 million
+  times and makes 115 million nodes.
+- **The process heap under Wine makes translating threads wait.** The same
+  code on 16 threads took 2.6 times the CPU under Wine that it took built for
+  Linux. `VICTORY_HEAP=stripes` (`crates/victory-gpu/src/heap.rs`, off by
+  default) gives each group of threads a private heap of the system's own and
+  takes the Windows build to the Linux build's time. On one thread it costs
+  2 % (16.9 s to 17.2 s).
+- **Not shown.** Any of this in the title or under Proton: a precompile needs a
+  device, so none was run, and no play was started. Peak commit with the
+  switch. Windows itself, and macOS. What in the translator's mix of blocks
+  Wine's heap is slow at: small blocks alone and a block grown by doubling to
+  1 MiB, tried as loops on 1, 4 and 16 threads, took the same time on both
+  heaps (issue #123).
+- **Beside it, for #23 and #26.** A probe of `GetWriteWatch`, `VirtualProtect`
+  and `VirtualQuery` under Wine by size of range and by busy threads, and run
+  6's figures for the askings, are in those issues' comments of this date.
