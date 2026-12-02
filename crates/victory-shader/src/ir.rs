@@ -88,12 +88,40 @@ pub enum Exit {
     Indirect,
 }
 
+/// The blocks an [`Exit`] leads to, at most two: read as a slice, or taken one by one.
+///
+/// It was a `Vec`: the walks over a program's blocks ask for it at every step
+/// ([`reverse_postorder`] once for each successor it looks at), and by a counting
+/// allocator that was 4 % of the allocations of a translation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Successors {
+    to: [usize; 2],
+    n: usize,
+}
+
+impl std::ops::Deref for Successors {
+    type Target = [usize];
+
+    fn deref(&self) -> &[usize] {
+        &self.to[..self.n]
+    }
+}
+
+impl IntoIterator for Successors {
+    type Item = usize;
+    type IntoIter = std::iter::Take<std::array::IntoIter<usize, 2>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.to.into_iter().take(self.n)
+    }
+}
+
 impl Exit {
-    pub fn successors(&self) -> Vec<usize> {
+    pub fn successors(&self) -> Successors {
         match *self {
-            Exit::Jump(b) => vec![b],
-            Exit::Branch { taken, not_taken } => vec![taken, not_taken],
-            Exit::End | Exit::Indirect => vec![],
+            Exit::Jump(b) => Successors { to: [b, 0], n: 1 },
+            Exit::Branch { taken, not_taken } => Successors { to: [taken, not_taken], n: 2 },
+            Exit::End | Exit::Indirect => Successors { to: [0, 0], n: 0 },
         }
     }
 }
@@ -1417,12 +1445,9 @@ fn multi_entry_loop(blocks: &[Block], inside: &[bool]) -> Option<(Vec<bool>, Vec
         let mut seen = vec![false; blocks.len()];
         let mut stack = vec![from];
         while let Some(b) = stack.pop() {
-            let next = if forward {
-                blocks[b].exit.successors()
-            } else {
-                blocks[b].preds.clone()
-            };
-            for n in next {
+            let forwards = blocks[b].exit.successors();
+            let next: &[usize] = if forward { &forwards } else { &blocks[b].preds };
+            for &n in next {
                 if inside[n] && !seen[n] {
                     seen[n] = true;
                     stack.push(n);
