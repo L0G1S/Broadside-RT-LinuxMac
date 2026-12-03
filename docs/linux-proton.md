@@ -830,7 +830,8 @@ in the same words and order. The checks are free memory, swap and zram
 together, `vm.max_map_count`, `/dev/ntsync`, free disk where the prefix and
 where the caches go, the kernel's age (the script ties 6.7 to the write
 watch's tracking), the NVIDIA driver's age (before 615,
-for Reflex), whether the kernel's log can be read, whether a sound server
+for Reflex), what other programs hold of the NVIDIA card's memory (below),
+whether the kernel's log can be read, whether a sound server
 answers, which of several makers' cards renders, and whether the card that
 renders has a screen on it. The last two read `/sys/class/drm` and run no
 program on the card. The new ones only warn, and the 8 GB figures in them are
@@ -838,6 +839,39 @@ guesses, as the script's comments say. The tests give `/proc`, `/sys` and
 `/dev` as constructed folders (`PLAY_PROTON_ROOT`, for tests only). One run on
 the development laptop, 2026-11-30 at 09:40, read the NVIDIA card's `HDMI-A-1` as
 disconnected.
+
+**The card's memory before a start (2026-12-02).** The preflight warns where
+`nvidia-smi` gives 512 MB or more of the card in use and under 8,192 MB left,
+and names the programs that hold it (`nvidia-smi pmon`, asked only then); the
+run's record gets a line `card memory held at the start by ...` beside its
+`card` line. Both figures are guesses from one card: the title filled the 8 GB
+card in the six runs it was read in, the laptop's nineteen records have 41 to
+194 MB in use at the start, and no run was made with more held. Not with
+`--amd`. Tested with a stand-in `nvidia-smi`; on the laptop `--check` read the
+real list (one program, 7 MB). No start has warned yet.
+
+What that reading cannot see is what the driver takes for the title itself, and
+a run's first budget line is not a measure of other programs either. Read from
+the logs of fifteen starts on the laptop (2026-11-29 to 12-02, no further run):
+`video memory as the system counts it, right before the swap chain is made`
+gave a budget of 6,476 to 6,625 MB with 186 MB in use in six starts (runs 6, 7
+and 11, both starts of run 10, the third start from Steam) and 7,447 to 7,588
+MB with 58 to 122 MB in use in the nine others. The six had made 691 to 739
+host compute pipelines before that line, the nine 0 to 332; no log of the six
+has a later `the system changed the budget` line, and eight of the nine have
+one to five, down to 4,703 to 6,561 MB at the least (the ninth is run 8, asked
+to close 14 s after the title came up). In the second start from Steam the
+system changed the budget 19 s after the swap chain was made (7,509 to 6,589
+MB, then twice more down and twice up), each time within 7 ms of a host compute
+pipeline; all 17 programs whose pipelines were made in the 60 ms before those
+changes had theirs made before the swap chain in the third start, whose log has
+no such change. That is the step of about 1 GB of "What the logs and the
+driver's source say" above, taken before the first line or after it. The
+launcher's own reading before the six starts was 41 to 193 MB in use, and
+before seven of the nine 45 to 194 MB (the first two have no record). So two
+starts' first lines can differ by 0.9 GB with nothing else on the card: another
+program's share is in the record's `card` line, and the driver's step in the
+log's `the system changed the budget` lines.
 
 **`--amd`** is the counterpart of `LaunchAMD.bat`, for a PC whose card is an
 AMD or Intel one: `--dlss off`, and no Ray Reconstruction, NVIDIA frame

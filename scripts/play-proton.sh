@@ -196,7 +196,9 @@
 # GB free, swap and zram together under 8 GB, vm.max_map_count under 262144, /dev/ntsync is absent,
 # the disk is under 20 GB free where the prefix goes or under 8 GB where the caches go, the kernel
 # is older than 6.7 (the write watch's tracking), the NVIDIA driver is older than 615 (Reflex; not
-# with --reflex off or --amd), the kernel's log cannot be read, no sound server answers, which of several
+# with --reflex off or --amd), other programs hold 512 MB or more of the NVIDIA card's memory and leave
+# the title under 8192 MB of it (it says which programs, by nvidia-smi; not with --amd), the kernel's log
+# cannot be read, no sound server answers, which of several
 # makers' cards renders is not decided, or the card that renders has no screen on it (every frame
 # crosses to the other card). A refusal where there is no display and no prefix yet, no sound
 # device (--null-sink gives one), or --close-on-fault or --minutes cannot work (no kernel's log for
@@ -394,6 +396,29 @@ outcome() {
 gb() { echo $((($1 + 524288) / 1048576)); }
 
 nvidia() { command -v nvidia-smi >/dev/null && timeout 15 nvidia-smi --query-gpu="$1" --format=csv,noheader,nounits 2>/dev/null | head -n 1; }
+# The programs that hold memory of the first NVIDIA card (the one the queries above are of), the largest
+# first, as nvidia-smi's process monitor lists them: "name N MB, name N MB", five at most and how many
+# more. Nothing where it lists none or cannot be read. The monitor's columns are found by their names in
+# its first line, since a driver can add one (620.70 has ccpm between fb and command), and a name is
+# what stands from the command column to the line's end; without that line they are taken as pid second,
+# fb fourth and the name the last word.
+card_holders() {
+    command -v nvidia-smi >/dev/null || return 0
+    timeout 15 nvidia-smi pmon -i 0 -c 1 -s m 2>/dev/null | awk '
+        BEGIN { pid = 2; fb = 4; name = 0 }
+        /^#/ {
+            if (!named) for (i = 2; i <= NF; i++) { if ($i == "pid") pid = i - 1; else if ($i == "fb") fb = i - 1; else if ($i == "command") name = i - 1 }
+            named = 1
+            next
+        }
+        $pid ~ /^[0-9]+$/ && $fb ~ /^[1-9][0-9]*$/ {
+            n = $(name ? name : NF)
+            if (name) for (i = name + 1; i <= NF; i++) n = n " " $i
+            print $fb, n
+        }' | sort -k1,1nr | awk '
+        NR <= 5 { out = out (NR > 1 ? ", " : "") substr($0, index($0, " ") + 1) " " $1 " MB" }
+        END { if (NR > 5) out = out " and " NR - 5 " more"; if (NR) print out }'
+}
 # the NVIDIA card's own words, how many makers' cards there are, and the card a start renders on
 look_at_cards() {
     if [[ -n $amd ]]; then
@@ -566,10 +591,27 @@ pc_checks() {
     else
         outcome warn "NVIDIA driver: $nv_driver" "the NVIDIA driver is older than 615: Reflex does not work (--reflex off leaves it out)"
     fi
+    # What other programs hold of the card's memory before the start is not there for the title. On the
+    # card of 8 GB the title filled it in the six runs it was read in (7.76 of 8.15 GB by nvidia-smi in
+    # four of them, 6.3 GB of that the layer's own count: docs/linux-proton.md), so the warning is for a
+    # start that leaves the title less than such a card whole (8192 MB), and only from 512 MB held, under
+    # which there is little to close: the laptop's nineteen records have 41 to 194 MB in use at the start,
+    # with its panel on the other card. Both figures are guesses: no run was made with more held, and
+    # what it costs in frames is not measured. Who holds it is asked of nvidia-smi only where the warning
+    # is given (one call more). The figure is of this moment, before anything of the title's runs: what
+    # starts with the title is not in it, and nor is what the driver takes beside the title's own count
+    # when its compute pipelines are made (about 1 GB on that card, the same document), which a run's
+    # first budget line has in it or not by when they were made.
+    nv_holders=
     if [[ -n $amd ]]; then
         outcome note "card memory: not asked of nvidia-smi" "not judged: --amd asks it nothing, and an AMD or Intel card's memory is not read here"
-    else
+    elif [[ ! $nv_total =~ ^[0-9]+$ || ! $nv_used =~ ^[0-9]+$ ]]; then
         outcome note "card memory: ${nv_name:-no NVIDIA card}${nv_total:+, $nv_total MB, ${nv_used:-?} MB in use}" "not judged: what the title needs depends on the size it draws at"
+    elif ((nv_used >= 512 && nv_total - nv_used < 8192)); then
+        nv_holders=$(card_holders || true)
+        outcome warn "card memory: $nv_name, $nv_total MB, $nv_used MB in use" "$nv_used MB of the card's $nv_total MB are in use before the start (${nv_holders:-nvidia-smi names no program}): the title has filled a card of 8 GB by itself, and what other programs hold is not there for it (close them first)"
+    else
+        outcome ok "card memory: $nv_name, $nv_total MB, $nv_used MB in use" "what other programs hold is not warned of (512 MB or more, with under 8192 MB left, would be); what the title needs is not judged: it depends on the size it draws at"
     fi
     cards_and_outputs
     kernel_log=1
@@ -618,7 +660,8 @@ unload_sink() { [[ -z $sink_module ]] || pactl unload-module "$sink_module" >/de
 
 # --check: the checks above for this PC, and nothing started: no program of Proton's, no prefix or
 # folder made, no record, no watcher. The only commands run are the ones that read: nvidia-smi's
-# queries, journalctl -k -n 1, wmctrl -lp (only where --close-on-fault or --minutes is asked for),
+# queries (and its list of the card's programs, only where the card's memory is warned of),
+# journalctl -k -n 1, wmctrl -lp (only where --close-on-fault or --minutes is asked for),
 # pactl info, uname and df. It exits with 2 where a start would have been refused, else with 0.
 check_this_pc() {
     look_at_cards
@@ -1366,6 +1409,8 @@ masked() { local s=$1; s=${s//"$game_dir"/<the title\'s folder>}; s=${s//"$(winp
         echo "settings rows taken out: ${rows_gone:-none}"
     else
         echo "card ${nv_name:-no NVIDIA card}, ${nv_total:-?} MB, ${nv_used:-?} MB in use at the start, driver ${nv_driver:-?}"
+        # (only where the preflight warned of it: nvidia-smi is not asked who holds it otherwise)
+        [[ -z $nv_holders ]] || echo "card memory held at the start by $(masked "$nv_holders")"
     fi
     if command -v vulkaninfo >/dev/null; then
         timeout 15 vulkaninfo --summary 2>/dev/null | grep -E '^\s*(deviceName|driverInfo)\s' | sed 's/^\s*/vulkan /' || true

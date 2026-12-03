@@ -812,6 +812,76 @@ class PlayProton(unittest.TestCase):
         self.assertIn("card memory: no NVIDIA card: not judged", r.stdout)
         self.assertEqual(self.run_it().stderr, "")
 
+    # nvidia-smi's process monitor as driver 620.70 prints it (a line of names, a line of units, a row a
+    # program), with rows that hold nothing and the row of a card nothing runs on
+    MONITOR = ("# gpu         pid   type     fb   ccpm    command \n"
+               "# Idx           #    C/G     MB     MB    name \n"
+               "    0       3219   C+G    300      0    a compositor   \n"
+               "    0       4100     G    900      0    browser        \n"
+               "    0       4200     C    180      0    recorder       \n"
+               "    0       4300     G      0      0    holds-nothing  \n"
+               "    0          -     -      -      -    -              \n")
+
+    def card_and_programs(self, total, used, monitor):
+        """A card as card() gives it, whose nvidia-smi also answers `pmon` with monitor and notes what it was asked."""
+        (self.fake / "pmon-says").write_text(monitor)
+        self.tool("nvidia-smi", '#!/usr/bin/env bash\necho "$*" >> "$FAKE/nvidia-smi-calls"\ncase $1 in *=name) echo "A Card";; '
+                  f'*=memory.total) echo {total};; *=memory.used) echo {used};; pmon) cat "$FAKE/pmon-says";; *) echo 620.1;; esac\n')
+
+    def test_card_memory_other_programs_hold_warns_with_their_names_and_goes_into_the_record(self):
+        self.card_and_programs(8151, 1400, self.MONITOR)
+        held = "browser 900 MB, a compositor 300 MB, recorder 180 MB"
+        r = self.check()
+        self.assertEqual(r.returncode, 0, "a warning refuses nothing")
+        self.assertEqual(self.said(r, "card memory"),
+                         f"card memory: A Card, 8151 MB, 1400 MB in use: would warn: 1400 MB of the card's 8151 MB are in use before the start ({held}): "
+                         "the title has filled a card of 8 GB by itself, and what other programs hold is not there for it (close them first)")
+        self.assertIn("1 would warn", r.stdout)
+        self.assertEqual([c for c in self.calls("nvidia-smi-calls") if c.startswith("pmon")], ["pmon -i 0 -c 1 -s m"], "asked once, of the first card")
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"play-proton: warning: 1400 MB of the card's 8151 MB are in use before the start ({held}): ", r.stderr)
+        record = next(self.logs().glob("run-record-*.txt")).read_text()
+        self.assertIn("card A Card, 8151 MB, 1400 MB in use at the start, driver 620.1\n", record, "the card's line is as it was")
+        self.assertIn(f"card memory held at the start by {held}\n", record)
+
+    def test_card_memory_is_warned_of_from_512_mb_held_where_under_8192_mb_are_left(self):
+        for total, used, warns in ((8151, 511, False), (8151, 512, True), (8151, 7000, True), (6144, 100, False), (6144, 600, True),
+                                   (12288, 4096, False), (12288, 4097, True), (24564, 3000, False), (24564, 16373, True)):
+            self.card_and_programs(total, used, self.MONITOR)
+            (self.fake / "nvidia-smi-calls").unlink(missing_ok=True)
+            line = self.said(self.check(), "card memory")
+            self.assertEqual("would warn" in line, warns, f"{total} {used}: {line}")
+            self.assertEqual(any(c.startswith("pmon") for c in self.calls("nvidia-smi-calls")), warns, "who holds it is asked only for a warning")
+        self.card_and_programs(8151, 194, self.MONITOR)
+        r = self.check()
+        self.assertEqual(self.said(r, "card memory"),
+                         "card memory: A Card, 8151 MB, 194 MB in use: what other programs hold is not warned of (512 MB or more, with under 8192 MB "
+                         "left, would be); what the title needs is not judged: it depends on the size it draws at")
+        self.assertIn("0 would warn", r.stdout)
+        r = self.run_it()
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertNotIn("card memory held", next(self.logs().glob("run-record-*.txt")).read_text())
+
+    def test_the_cards_programs_are_read_by_the_monitors_own_column_names(self):
+        older = ("# gpu        pid  type    fb    command\n# Idx          #   C/G    MB    name\n"
+                 "    0       1200     G   700    one\n    0       1300     C   650    two words\n")
+        wider = ("# gpu   pid   type   new   fb   ccpm   command\n    0   77   G   5   40   0   last\n    0   78   G   9   800   0   first\n")
+        no_names = "    0       1200     G   700     0    one\n    0       1300     G    90     0    two\n"
+        many = self.MONITOR + "".join(f"    0       5{i:03}     G     {10 + i}      0    small{i}\n" for i in range(4))
+        for monitor, held in ((older, "one 700 MB, two words 650 MB"), (wider, "first 800 MB, last 40 MB"), (no_names, "one 700 MB, two 90 MB"),
+                              (many, "browser 900 MB, a compositor 300 MB, recorder 180 MB, small3 13 MB, small2 12 MB and 2 more"),
+                              ("", "nvidia-smi names no program"), ("# gpu pid type fb ccpm command\n    0   -   -   -   -   -\n", "nvidia-smi names no program"),
+                              ("NVIDIA-SMI has failed\n", "nvidia-smi names no program")):
+            self.card_and_programs(8151, 1400, monitor)
+            self.assertIn(f"are in use before the start ({held}): ", self.said(self.check(), "card memory"), monitor)
+        # the stand-in every other test has answers what it does not know with the driver's version: no program is read out of that
+        self.card(8151, 1400)
+        self.assertIn("(nvidia-smi names no program)", self.said(self.check(), "card memory"))
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("card memory held", next(self.logs().glob("run-record-*.txt")).read_text(), "no line where no program was named")
+
     def test_swap_and_zram_together_must_be_8_gb(self):
         for zram, disk, ok in ((8388604, 0, True), (0, 8388604, True), (4 * GB, 4 * GB, True), (2 * GB, 0, False), (0, 0, False),
                                (1 * GB, 6 * GB, False)):
